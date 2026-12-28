@@ -187,8 +187,8 @@ TEST(EqmomSchemaTest, CenteredInversionVersionIsBoundInRevisionTwoBytes)
              EqmomClosureVersions{.inversion = static_cast<EqmomInversionVersion>(4)},
              EqmomClosureVersions{.inversion = EqmomInversionVersion::StrictCentered,
                  .quadrature = static_cast<EqmomQuadratureVersion>(3)},
-             EqmomClosureVersions{.inversion = EqmomInversionVersion::StrictCentered,
-                 .packing = static_cast<EqmomPackingVersion>(3)}})
+             EqmomClosureVersions{
+                 .inversion = EqmomInversionVersion::StrictCentered, .packing = static_cast<EqmomPackingVersion>(3)}})
         EXPECT_THROW((void) eqmom_test::with_coordinates(v2, coordinates, invalid), std::invalid_argument);
 }
 
@@ -353,6 +353,16 @@ TEST(EqmomSchemaTest, RejectsUnsupportedLayoutsBoundariesAndUnrepresentableScale
     EXPECT_THROW(family({tail(0, 1, 2)}, 1., Lower::ClosedPhysicalMinimum), std::invalid_argument);
     for (double invalid : {0., -1., infinity})
         EXPECT_THROW(family({tail(0, 1, 2)}, invalid), std::invalid_argument);
+}
+
+TEST(EqmomSchemaTest, OwnsSeparateStorageForMovedSegmentSpecifications)
+{
+    std::vector specs{beta(0, 1, 1, 2)};
+    // Save the address as an integer. The moved input storage need not outlive construction.
+    const auto input_address = reinterpret_cast<std::uintptr_t>(specs.data());
+    const auto schema = family(std::move(specs));
+    EXPECT_NE(reinterpret_cast<std::uintptr_t>(schema.segments().data()), input_address);
+    EXPECT_EQ(schema.segments().front().quadrature_order, 2u);
 }
 
 TEST(EqmomSchemaTest, ChecksNamedGasCatalogAndCompositionForPositiveAndSignedStock)
@@ -546,7 +556,31 @@ TEST(EqmomInversionTest, SecondaryQuadratureHandlesMixedOrdersUpToTheSchemaLimit
     append(expanded, analytical_moments(Kernel::ShiftedGamma, {{2., .5}}, .125, 3));
     const auto inversion = invert_eqmom_moments(schema, expanded);
     ASSERT_TRUE(inversion.valid());
+    for (const auto& segment : inversion.segments)
+        ASSERT_EQ(segment.status, Status::OneKernel);
     check_secondary(schema, expanded, inversion);
+}
+
+TEST(EqmomInversionTest, SecondaryQuadratureRejectsOversizedOrderAfterSchemaValidation)
+{
+    auto schema = family({beta(0, 1, 1, 2)});
+    const EqmomExpandedMoments expanded{analytical_moments(Kernel::Beta, {{1., .5}}, .5, 3)};
+    const auto inversion = invert_eqmom_moments(schema, expanded);
+    ASSERT_TRUE(inversion.valid());
+    ASSERT_EQ(inversion.segments.front().status, Status::OneKernel);
+
+    // Inject an invalid order into the live non-const schema to exercise the scratch bound.
+    auto& spec = const_cast<EqmomSegmentSpec&>(schema.segments().front());
+    spec.quadrature_order = EqmomPopulationSchema::max_quadrature_order + 1;
+    try
+    {
+        (void) build_eqmom_quadrature(schema, expanded, inversion);
+        FAIL() << "Oversized secondary quadrature order was accepted.";
+    }
+    catch (const std::invalid_argument& error)
+    {
+        EXPECT_STREQ(error.what(), "Invalid EQMOM secondary quadrature order.");
+    }
 }
 
 TEST(EqmomInversionTest, SecondaryQuadratureResolvesSmallPositiveBetaAndGammaShapeParameters)
@@ -948,8 +982,8 @@ TEST(EqmomCenteredInversionTest, EnclosesTheAnnularCubicBetaRootNearTheVarianceL
     auto spec = beta(lower, upper, 2, 4);
     spec.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
     const auto schema = family({spec}, 2.14e-21, Lower::ClosedPhysicalMinimum, centered_versions);
-    const std::array half_step{358505519.73255515, 1128410.0008139436, 3587.1183808334995,
-        11.515680838840748, 0.03732990744700846};
+    const std::array half_step{
+        358505519.73255515, 1128410.0008139436, 3587.1183808334995, 11.515680838840748, 0.03732990744700846};
     const auto fit = invert_eqmom_segment(schema, 0, half_step);
     ASSERT_EQ(fit.status, Status::TwoKernels);
     const auto expanded = EqmomExpandedMoments{{half_step.begin(), half_step.end()}};
@@ -957,8 +991,8 @@ TEST(EqmomCenteredInversionTest, EnclosesTheAnnularCubicBetaRootNearTheVarianceL
     EXPECT_EQ(rule.points.size(), 8u);
     expect_certificate(fit, half_step.size());
 
-    const std::array pure_birth{986471731.09521627, 3104957.4748053807, 9870.3913667029847,
-        31.68678802896272, 0.10271773838324667};
+    const std::array pure_birth{
+        986471731.09521627, 3104957.4748053807, 9870.3913667029847, 31.68678802896272, 0.10271773838324667};
     const auto single = invert_eqmom_segment(schema, 0, pure_birth);
     ASSERT_EQ(single.status, Status::OneKernel);
     expect_certificate(single, pure_birth.size());
@@ -978,8 +1012,8 @@ TEST(EqmomCenteredInversionTest, CertifiesTheCubicBetaBirthAfterNativeMassRecove
     auto spec = beta(lower, upper, 2, 4);
     spec.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
     const auto schema = family({spec}, 2.1411969704311708e-21, Lower::ClosedPhysicalMinimum, centered_versions);
-    const std::array birth{4279803.9653055929, 8977.1540282366732, 19.018039324298279,
-        0.040687639416053994, 8.789965910869497e-05};
+    const std::array birth{
+        4279803.9653055929, 8977.1540282366732, 19.018039324298279, 0.040687639416053994, 8.789965910869497e-05};
     const auto single = invert_eqmom_segment(schema, 0, birth);
     ASSERT_EQ(single.status, Status::OneKernel);
     expect_certificate(single, birth.size());
@@ -1153,8 +1187,8 @@ TEST(EqmomCenteredInversionTest, TransportedGammaAtomsCertifyBeforeAndAfterCompa
     const auto gamma = conditioning_schema(Kernel::ShiftedGamma, coordinate, .75, 2, centered_versions);
     const auto beta_schema = conditioning_schema(Kernel::Beta, coordinate, 0., 2, centered_versions);
     // Kinetic ALE perturbed the raw orders. Compact recovery then moved M3 by six ULPs.
-    const std::array packed{0x1.f33334e901ddap+12, 0x1.766667aec1662p+12, 0x1.18cccdc3110cap+12,
-        0x1.a53334a499928p+11, 0x1.3be6677b732e1p+11};
+    const std::array packed{0x1.f33334e901ddap+12, 0x1.766667aec1662p+12, 0x1.18cccdc3110cap+12, 0x1.a53334a499928p+11,
+        0x1.3be6677b732e1p+11};
     auto prepack = packed;
     prepack[3] = 0x1.a53334a49992ep+11;
     ASSERT_GT(Rational(packed[0]) * Rational(packed[2]), Rational(packed[1]) * Rational(packed[1]));
@@ -1181,8 +1215,8 @@ TEST(EqmomCenteredInversionTest, TransportedGammaAtomsCertifyBeforeAndAfterCompa
 TEST(EqmomCenteredInversionTest, NearAtomPositiveVariancePreservesAResolvedKernel)
 {
     constexpr double mean = .5, width = 0x1.8p-52;
-    const auto schema = conditioning_schema(Kernel::ShiftedGamma, EqmomCoordinateKind::PhysicalMass, 0., 1,
-        centered_versions);
+    const auto schema =
+        conditioning_schema(Kernel::ShiftedGamma, EqmomCoordinateKind::PhysicalMass, 0., 1, centered_versions);
     const auto exact = exact_kernel(Kernel::ShiftedGamma, 1., mean, width);
     const std::array raw{1., mean, exact[2].convert_to<double>()};
     // The three-order block has resolved variance inside the fallback's rounding allowance.
@@ -1195,8 +1229,8 @@ TEST(EqmomCenteredInversionTest, NearAtomPositiveVariancePreservesAResolvedKerne
 
 TEST(EqmomCenteredInversionTest, NearAtomRejectsExcessRawErrorAndResolvedNegativeVariance)
 {
-    const auto schema = conditioning_schema(Kernel::ShiftedGamma, EqmomCoordinateKind::PhysicalMass, 0., 2,
-        centered_versions);
+    const auto schema =
+        conditioning_schema(Kernel::ShiftedGamma, EqmomCoordinateKind::PhysicalMass, 0., 2, centered_versions);
     constexpr double mean = .5, second = mean * mean, third = mean * second, fourth = mean * third;
     constexpr double variance = 3 * 0x1p-54;
     const std::array positive{1., mean, second + variance, third * (1 + 192 * epsilon), fourth};
@@ -1643,8 +1677,8 @@ TEST(EqmomCenteredInversionTest, RecoversCubicBetaWithoutAnOuterPhantom)
     const auto schema = family({segment}, 2.1411969704311708e-21, Lower::ClosedPhysicalMinimum, centered_versions);
     const long double b = std::cbrt(static_cast<long double>(lower));
     const long double a = std::cbrt(static_cast<long double>(upper)) - b;
-    const std::array<Rational, 4> kg_coefficients{Rational(lower), Rational(3 * b * b * a),
-        Rational(3 * b * a * a), Rational(a * a * a)};
+    const std::array<Rational, 4> kg_coefficients{
+        Rational(lower), Rational(3 * b * b * a), Rational(3 * b * a * a), Rational(a * a * a)};
     const auto kg = [&](const ExactBlock& block)
     {
         Rational result = 0;
@@ -1656,10 +1690,9 @@ TEST(EqmomCenteredInversionTest, RecoversCubicBetaWithoutAnOuterPhantom)
     // The first endpoint had no admissible common width. The second had a far
     // primary with weight 0.0044 and mean 0.691, despite M0 near 5.6e9.
     constexpr std::array blocks{
-        std::array{5584887298.8971109, 11552542.618324278, 24719.065804378894, 54.651170875624373,
-            0.12570934819896568},
-        std::array{5576335696.6164341, 11535720.048694275, 24682.427499500573, 54.564468182215606,
-            0.12549079379388767}};
+        std::array{5584887298.8971109, 11552542.618324278, 24719.065804378894, 54.651170875624373, 0.12570934819896568},
+        std::array{
+            5576335696.6164341, 11535720.048694275, 24682.427499500573, 54.564468182215606, 0.12549079379388767}};
     EXPECT_EQ(schema.moment_width(0), 5u);
     EXPECT_EQ(schema.max_quadrature_points(), 20u);
     for (const auto& raw : blocks)
@@ -2218,8 +2251,8 @@ TEST(EqmomBetaReductionTest, CertifiesUnresolvedAnnularTransportStocksOnBothSide
     auto left = beta(lower, upper, 2, 4);
     auto right = tail(upper, 2, 4);
     left.coordinate = right.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
-    const auto catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
-        {7, "hydrogen", .002, {{"H", 2}}, {SpeciesPhase::Dispersed}}});
+    const auto catalog = std::make_shared<const SpeciesCatalog>(
+        std::vector<SpeciesDefinition>{{7, "hydrogen", .002, {{"H", 2}}, {SpeciesPhase::Dispersed}}});
     const EqmomPopulationSchema schema{catalog, catalog->fingerprint(), "bubbles", PhaseBinding{},
         2.1412823857697685e-21, {{7, 1.}}, {left, right}, Lower::ClosedPhysicalMinimum, Upper::Unbounded,
         centered_versions};
@@ -2228,12 +2261,12 @@ TEST(EqmomBetaReductionTest, CertifiesUnresolvedAnnularTransportStocksOnBothSide
         std::array<double, 5> before;
         double packed_cubic, moles;
     };
-    for (const auto& fixture : {Fixture{{33011299292402.633, 68232435193.444458, 142411971.34592256,
-                                    300115.60465205018, 638.52362507384703},
-                                    300115.60465205036, 3.6095944849125384e-05},
-             Fixture{{2241791248579.9243, 4580028019.3620243, 9450297.3741350528,
-                         19691.770829644032, 41.432814853592376},
-                 19691.770829644036, 2.4039140832000733e-06}})
+    for (const auto& fixture :
+        {Fixture{{33011299292402.633, 68232435193.444458, 142411971.34592256, 300115.60465205018, 638.52362507384703},
+             300115.60465205036, 3.6095944849125384e-05},
+            Fixture{
+                {2241791248579.9243, 4580028019.3620243, 9450297.3741350528, 19691.770829644032, 41.432814853592376},
+                19691.770829644036, 2.4039140832000733e-06}})
     {
         const auto number = fixture.before[0];
         const std::array native{fixture.moles};
@@ -2245,7 +2278,8 @@ TEST(EqmomBetaReductionTest, CertifiesUnresolvedAnnularTransportStocksOnBothSide
         for (const auto* stock : {static_cast<const EqmomExpandedMoments*>(&transported), &canonical})
         {
             SCOPED_TRACE(number);
-            const auto proposal = propose_eqmom_mass_preserving_beta1(schema, number, native, *stock, 0, reduction_band);
+            const auto proposal =
+                propose_eqmom_mass_preserving_beta1(schema, number, native, *stock, 0, reduction_band);
             EXPECT_EQ(proposal.receipt.predecessor_status, Status::IllConditioned);
             ASSERT_EQ(proposal.receipt.reason, ReductionReason::Accepted);
             ASSERT_TRUE(proposal.candidate);
@@ -2275,7 +2309,8 @@ TEST(EqmomBetaReductionTest, CertifiesUnresolvedAnnularTransportStocksOnBothSide
 
 TEST(EqmomBetaReductionTest, RejectsUnresolvedRealizabilityAndWideWidthClusters)
 {
-    const auto schema = conditioning_schema(Kernel::Beta, EqmomCoordinateKind::CubeRootPhysicalMass, 0, 2, centered_versions);
+    const auto schema =
+        conditioning_schema(Kernel::Beta, EqmomCoordinateKind::CubeRootPhysicalMass, 0, 2, centered_versions);
     const auto propose = [&](const auto& block)
     {
         const EqmomExpandedMoments expanded{{block.begin(), block.end()}};
@@ -2307,11 +2342,11 @@ TEST(EqmomBetaReductionTest, CertifiesAnAmbiguousWidthClusterFromNativeDensityRe
     auto segment = beta(1.8185412232057999e-22, 4.38038928024053e-14, 2, 4);
     segment.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
     const auto schema = family({segment}, 2.1412823857697685e-21, Lower::ClosedPhysicalMinimum, centered_versions);
-    const std::array raw{1468896247812.1138, 3000914699.3677025, 6191855.237452222,
-        12901.794815204712, 27.145638797074508};
+    const std::array raw{
+        1468896247812.1138, 3000914699.3677025, 6191855.237452222, 12901.794815204712, 27.145638797074508};
     const auto native = moles(eqmom_coordinate_detail::EqmomSegmentCoordinate{schema, 0}.segment_mass_kg(raw));
-    const auto proposal = propose_eqmom_mass_preserving_beta1(schema, raw[0], native, expanded_block(raw), 0,
-        reduction_band);
+    const auto proposal =
+        propose_eqmom_mass_preserving_beta1(schema, raw[0], native, expanded_block(raw), 0, reduction_band);
     EXPECT_EQ(proposal.receipt.predecessor_status, Status::AmbiguousWidth);
     ASSERT_EQ(proposal.receipt.reason, ReductionReason::Accepted);
     ASSERT_TRUE(proposal.candidate);

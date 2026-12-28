@@ -77,28 +77,6 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Diagnostics
 
 using StageGeometry = EqmomStageGeometry;
 
-// Rows belong to the represented compact stock. Reuse them only at the
-// rounding mode used for the callback-free unpack and inversion.
-struct SIMPLEFLUID_SOLVERS_LOCAL LinearStockRows
-{
-    EqmomBudgetSnapshot stocks;
-    int rounding = -1;
-
-    [[nodiscard]] bool usable_at(int mode) const noexcept { return mode >= 0 && mode == rounding; }
-
-    void capture(const EqmomTransportFieldState& fields, std::span<const double> work_origin = {})
-    {
-        stocks.capture(fields, work_origin);
-        rounding = std::fegetround();
-    }
-
-    void refresh(const EqmomTransportFieldState& fields, std::span<const double> work_origin = {})
-    {
-        if (!usable_at(std::fegetround()))
-            capture(fields, work_origin);
-    }
-};
-
 SIMPLEFLUID_SOLVERS_LOCAL void require_linear(bool condition, const char* message)
 {
     if (!condition)
@@ -617,8 +595,8 @@ SIMPLEFLUID_SOLVERS_LOCAL bool empty_donor_stencil(
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL std::vector<Block> linear_stage(const Mesh& mesh, const Face& carrier,
-    const EqmomTransportFieldState& stage, LinearStockRows& stage_rows, std::span<const double> work_origin,
-    EqmomTransportFieldState& endpoint, LinearStockRows& endpoint_rows, const EqmomExpandedLayout& layout,
+    const EqmomTransportFieldState& stage, EqmomStockRows& stage_rows, std::span<const double> work_origin,
+    EqmomTransportFieldState& endpoint, EqmomStockRows& endpoint_rows, const EqmomExpandedLayout& layout,
     std::span<const Stencil> stencils, std::span<const double> rates, std::span<const unsigned char> escape_faces,
     double h, bool mc, bool with_drift, const Import& cell_import, const Import& face_import, MultiVector& owned_stocks,
     MultiVector& overlap_stocks, MultiVector& owned_packets, MultiVector& overlap_packets,
@@ -803,7 +781,7 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
     const EqmomPlanarContext* planar)
 {
     using namespace linear_detail;
-    LinearStockRows initial_rows;
+    EqmomStockRows initial_rows;
     initial_rows.rounding = std::fegetround();
     validate_eqmom_transport(
         mesh, carrier, fields, duration_s, planar, options.use_supplied_drift, &initial_rows.stocks);
@@ -832,8 +810,8 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
     std::optional<EqmomExpandedLayout> checked_layout;
     EqmomTransportResult result;
     std::array<EqmomTransportFieldState, 2> euler_endpoints;
-    std::array<LinearStockRows, 2> euler_rows;
-    LinearStockRows midpoint_rows;
+    std::array<EqmomStockRows, 2> euler_rows;
+    EqmomStockRows midpoint_rows;
     Block midpoint;
     std::vector<double> carrier_rates;
     std::vector<std::vector<Sum>> integrated;
@@ -930,9 +908,9 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
             });
         return stage;
     };
-    const auto stage_maximum_rate = [&](const StageTransport& stage)
+    const auto stage_limit = [&](const StageTransport& stage)
     {
-        double local = 0., maximum = 0.;
+        double local = 0., limit = 0.;
         collective_detail::collective_local_validation(mesh, "EQMOM linear scaled stage rates",
             [&]
             {
@@ -944,11 +922,14 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
                     local = std::max(local, scaled_rate);
                 }
             });
-        Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local, &maximum);
-        return maximum;
+        // Divide before the reduction. Ranks with different rounding modes
+        // can otherwise obtain different limits from the same maximum rate.
+        const double local_limit = local > 0. ? options.cfl / local : duration_s;
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_MIN, 1, &local_limit, &limit);
+        return limit;
     };
     auto stage = build_stage(duration_s);
-    double maximum_rate = stage_maximum_rate(stage);
+    double limit = stage_limit(stage);
     Diagnostics diagnostics;
     // The first predecessor uses the accepted EOS work origin on a moving
     // mesh. Later substeps use the work carried by the committed midpoint.
@@ -957,16 +938,14 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
     auto start_work_origin = accepted_volume;
     for (double remaining = duration_s; remaining > 0.;)
     {
-        require_linear(result.substep_durations_s.size() < options.max_substeps,
-            "EQMOM linear transport exhausted its substep cap.");
-        const double limit = maximum_rate > 0. ? options.cfl / maximum_rate : remaining;
-        double h = select_eqmom_substep(remaining, std::min(remaining, limit));
+        auto interval = select_eqmom_substep(comm, remaining, limit);
+        auto& [h, next_remaining] = interval;
         double cfl = 0.;
         StageTransport end;
         for (;;)
         {
             if (planar)
-                end = build_stage(remaining - h);
+                end = build_stage(next_remaining);
             auto local = stage_cfl(stage.stencils, h, options.cfl);
             if (planar)
             {
@@ -981,11 +960,16 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
                 cfl = global[0];
                 break;
             }
-            h = select_eqmom_substep(remaining, h * .5);
+            interval = select_eqmom_substep(comm, remaining, std::nextafter(h, 0.));
         }
 
-        collective_detail::collective_local_validation(
-            mesh, "EQMOM linear SSPRK2 initial stock", [&] { result.substep_durations_s.push_back(h); });
+        collective_detail::collective_local_validation(mesh, "EQMOM linear SSPRK2 initial stock",
+            [&]
+            {
+                result.substep_durations_s.push_back(h);
+                require_linear(next_remaining == 0. || result.substep_durations_s.size() < options.max_substeps,
+                    "EQMOM linear transport exhausted its substep cap.");
+            });
         const auto* predecessor = start;
         auto* predecessor_rows = start_rows;
         auto work_origin = start_work_origin;
@@ -994,7 +978,7 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
             // The first Euler update advances extensive amounts to the end of
             // this subinterval. Their concentrations use that stage volume.
             const auto& evaluation = planar && rk == 1 ? end : stage;
-            const StageGeometry geometry(mesh, planar, duration_s, planar && rk == 1 ? remaining - h : remaining);
+            const StageGeometry geometry(mesh, planar, duration_s, planar && rk == 1 ? next_remaining : remaining);
             auto& endpoint = euler_endpoints[rk];
             auto& endpoint_rows = euler_rows[rk];
             std::ranges::fill(stage_reduction, Sum{});
@@ -1041,11 +1025,11 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
         start_work_origin = {};
         midpoint_rows.rounding = -1;
         result.maximum_cfl = std::max(result.maximum_cfl, cfl);
-        remaining -= h;
+        remaining = next_remaining;
         if (planar && remaining > 0.)
         {
             stage = std::move(end);
-            maximum_rate = stage_maximum_rate(stage);
+            limit = stage_limit(stage);
         }
     }
     // The integrated receipts need only the accepted origin and the last midpoint.

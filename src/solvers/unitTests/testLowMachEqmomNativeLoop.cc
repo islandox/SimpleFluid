@@ -7,6 +7,7 @@
 #include "solvers/LowMachEqmom.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "solvers/details/LowMachEqmomNativeSources.hh"
+#include "solvers/details/LowMachEqmomNativeThermal.hh"
 #include "solvers/details/LowMachSourceStage.hh"
 #include "solvers/unitTests/EqmomNativeBeta1Fixtures.hh"
 #include "solvers/unitTests/LowMachEqmomNativeFixtures.hh"
@@ -17,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstdlib>
 #include <functional>
@@ -1815,6 +1817,64 @@ TEST_F(LowMachEqmomNativeLoop, TwoSectionalFamiliesRetainTheirOwnCaloricScales)
         relative(cell.phases[bubble_phase].internal_energy, count * mass * reference_energy);
         relative(cell.phases[carrier_phase].internal_energy, second_mass * reference_energy);
     }
+}
+
+TEST_F(LowMachEqmomNativeLoop, FinalGasViscositySurvivesARestoredRoundingMode)
+{
+    struct RestoreRounding
+    {
+        int mode = std::fegetround();
+        ~RestoreRounding()
+        {
+            if (mode >= 0)
+                (void) std::fesetround(mode);
+        }
+    } original_rounding;
+    ASSERT_EQ(std::fesetround(FE_UPWARD), 0);
+    ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+
+    constexpr double count = .625, mass = .4;
+    const auto catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
+        {1, "test species", 1., {{"G", 1.}}, {SpeciesPhase::Liquid, SpeciesPhase::Dispersed}}});
+    const auto gas = make_ideal_gas_mixture(catalog, {{2., initial_temperature, 0.}}, bounds,
+        EnergyConvention::IncludesFormationEnergy, 1.,
+        [](double, double, std::span<const double>)
+        {
+            (void) std::fesetround(FE_UPWARD);
+            return std::pair{1., 1.};
+        });
+    const auto liquid = std::make_shared<const MixtureThermodynamics>(catalog, bounds, EOSKind::Liquid,
+        [](double temperature, double pressure, std::span<const double>)
+        {
+            (void) std::fesetround(FE_TONEAREST);
+            const double energy = temperature - initial_temperature;
+            return MixtureThermodynamicPoint{1., energy, energy + pressure, 1., 0., 0., 0., {pressure}, {}, 1., 1.};
+        });
+    const auto schema = std::make_shared<const EqmomPopulationSchema>(catalog, catalog->fingerprint(), family_name,
+        roles[bubble_phase], 1., std::vector<EqmomMassFraction>{{1, 1.}}, std::vector{beta(0., 1., 1), gamma()},
+        EqmomLowerBoundaryPolicy::OpenZero, EqmomUpperBoundaryPolicy::Unbounded);
+    Flow::Options options;
+    options.eqmom_families = {nullptr, schema};
+    Flow::CellState cell;
+    cell.phases = {{liquid, {.9375}, initial_pressure, 0., initial_temperature},
+        {gas, {.25}, initial_pressure, 0., initial_temperature}};
+    cell.phase_numbers = {std::nullopt, count};
+    EqmomExpandedMoments moments{std::vector<double>(schema->total_moment_width())};
+    double moment = count;
+    for (double& order : moments.segment(*schema, 0))
+    {
+        order = moment;
+        moment *= mass;
+    }
+    cell.eqmom_shape = {std::nullopt, eqmom_pack_moments(*schema, count, cell.phases[bubble_phase].moles, moments)};
+
+    // The gas rounds its count-volume product upward. The liquid restores nearest before the endpoint uses it.
+    const auto recovered =
+        eqmom_native_detail::recover_work(cell, options, nullptr, 0, std::array{.9375, .0625}, initial_pressure);
+    ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+    const auto canonical = eqmom_native_detail::sample_accepted_phase(recovered.cell, options, bubble_phase);
+    EXPECT_EQ(canonical.viscosity, 1.);
+    EXPECT_EQ(recovered.viscosities.at(bubble_phase), canonical.viscosity);
 }
 
 TEST_F(LowMachEqmomNativeLoop, ActiveCapillaryReplayClosesFixedAndMovingPressureRoots)

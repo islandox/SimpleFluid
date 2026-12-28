@@ -53,6 +53,14 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LocalTrace
     std::vector<double> certified_rates;
 };
 
+// Keep pending compact endpoints alongside the stage reservation scratch.
+// A late EOS callback can invalidate even the first cell's budget row.
+struct SIMPLEFLUID_SOLVERS_LOCAL CellUpdate
+{
+    std::vector<double> remainders;
+    std::optional<EqmomFamilyCellState> endpoint;
+};
+
 class SIMPLEFLUID_SOLVERS_LOCAL Exchange
 {
     const Import& importer;
@@ -68,7 +76,6 @@ public:
     auto read() const { return overlap.getLocalViewHost(Tpetra::Access::ReadOnly); }
     void synchronize() { overlap.doImport(owned, importer, Tpetra::REPLACE); }
 };
-
 
 SIMPLEFLUID_SOLVERS_LOCAL void add_product(Sum& sum, double left, double right)
 {
@@ -313,7 +320,7 @@ SIMPLEFLUID_SOLVERS_LOCAL double local_step_limit(const Mesh& mesh, const EqmomS
 
 template<class Speeds>
 SIMPLEFLUID_SOLVERS_LOCAL double reserve_samples(const Mesh& mesh, const std::vector<LocalTrace>& local,
-    const Speeds& speeds, size_t capacity, double duration, double cap, std::vector<std::vector<double>>& remainders,
+    const Speeds& speeds, size_t capacity, double duration, double cap, std::vector<CellUpdate>& updates,
     bool& exceeds_cap)
 {
     double maximum = 0;
@@ -322,7 +329,7 @@ SIMPLEFLUID_SOLVERS_LOCAL double reserve_samples(const Mesh& mesh, const std::ve
         const auto cell = static_cast<LO>(c);
         const auto& donor = local[c];
         const auto volume = donor.bulk_volume;
-        auto& remaining = remainders[c];
+        auto& remaining = updates[c].remainders;
         remaining.resize(donor.samples.size());
         std::vector<Reservation> reserve(remaining.size());
         Reservation certificate;
@@ -457,8 +464,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const Face& carri
                     const double oriented_rate = side == 0 ? carrier_rate : -carrier_rate;
                     const double portion_from_carrier =
                         multiply_divide(duration, oriented_rate, trace(donor, bulk_volume));
-                    add_product(sums[packet_layout.carrier_volume],
-                        trace(donor, base + weight) * portion_from_carrier, bubble_volume_m3);
+                    add_product(sums[packet_layout.carrier_volume], trace(donor, base + weight) * portion_from_carrier,
+                        bubble_volume_m3);
                 }
                 add_product(sums[packet_layout.mass], moved, mass);
                 const double moved_mass = moved * mass;
@@ -492,11 +499,10 @@ SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const Face& carri
 }
 
 template<class Packets>
-SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFieldState& state,
+SIMPLEFLUID_SOLVERS_LOCAL void prepare_packet_updates(const Mesh& mesh, const EqmomTransportFieldState& state,
     const EqmomExpandedLayout& layout, const PacketLayout& packet_layout, const std::vector<LocalTrace>& local,
-    const std::vector<std::vector<double>>& remainders, const Packets& packets, const EqmomStageGeometry& geometry,
-    const EqmomBudgetSnapshot& predecessor, const EqmomBetaReductionPolicy* beta_reduction,
-    std::span<Sum> reduction_changes)
+    std::vector<CellUpdate>& updates, const Packets& packets, const EqmomStageGeometry& geometry,
+    const EqmomStockRows& predecessor, const EqmomBetaReductionPolicy* beta_reduction, std::span<Sum> reduction_changes)
 {
     const auto& schema = *state.schema;
     std::vector<Sum> incoming(layout.total_channels), outgoing(layout.total_channels), net(layout.total_channels);
@@ -507,7 +513,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFie
     for (size_t c = 0; c < local.size(); ++c)
     {
         const auto cell = static_cast<LO>(c);
-        auto& stock = state.cells[c];
+        const auto& stock = state.cells[c];
+        const auto& donor = local[c];
         std::ranges::fill(incoming, Sum{});
         std::ranges::fill(outgoing, Sum{});
         std::ranges::fill(net, Sum{});
@@ -542,12 +549,12 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFie
         std::ranges::fill(retained_segment, 0);
         Sum caloric_magnitude, retained_kg;
         bool has_retained_sample = false;
-        for (size_t i = 0; i < local[c].samples.size(); ++i)
+        for (size_t i = 0; i < donor.samples.size(); ++i)
         {
-            const auto& sample = local[c].samples[i];
+            const auto& sample = donor.samples[i];
             const auto& point = sample.point;
             add_product(caloric_magnitude, point.weight, std::abs(sample.internal_energy_J));
-            const double count = remainders[c][i];
+            const double count = updates[c].remainders[i];
             if (count == 0)
                 continue;
             has_retained_sample = true;
@@ -561,8 +568,10 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFie
             expanded[q] = retained[q].value();
         (void) certify_eqmom_channels(schema, layout, expanded, retained_kg.value());
 
-        // The retained packet is certified. Reuse its scratch for the candidate, reading the frozen row.
-        const auto original = predecessor.cell(c);
+        // Donor callbacks or an earlier cell commit may have changed the rounding mode.
+        const bool reuse = predecessor.usable_at(std::fegetround());
+        const auto fresh = reuse ? std::vector<double>{} : expand_eqmom_cell(state, stock);
+        const auto original = reuse ? predecessor.stocks.cell(c) : std::span<const double>(fresh);
         const auto apply = [&](size_t q, bool exhausted)
         {
             auto conserved = net[q];
@@ -615,7 +624,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFie
                 "EQMOM kinetic exhausted donor has inconsistent canonical work volume.");
             volume = 0.;
         }
-        stock = commit_eqmom_cell(state, stock, expanded, volume, beta_reduction, reduction_changes);
+        updates[c].endpoint.emplace(
+            commit_eqmom_cell(state, stock, expanded, volume, beta_reduction, reduction_changes));
     }
 }
 
@@ -678,8 +688,11 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
     const EqmomPlanarContext* planar)
 {
     using namespace kinetic;
-    EqmomBudgetSnapshot initial_budget;
-    validate_eqmom_transport(mesh, carrier, fields, duration_s, planar, true, &initial_budget);
+    EqmomStockRows initial_budget;
+    initial_budget.rounding = std::fegetround();
+    validate_eqmom_transport(mesh, carrier, fields, duration_s, planar, true, &initial_budget.stocks);
+    if (!initial_budget.usable_at(std::fegetround()))
+        initial_budget.rounding = -1;
     collective_detail::collective_local_validation(mesh, "EQMOM kinetic options",
         [&]
         {
@@ -712,17 +725,17 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
     {
         collective_detail::require_uniform_value(mesh, beta_reduction->maximum_between_primary_fraction,
             "EQMOM kinetic Beta reduction primary variance fraction");
-        collective_detail::require_uniform_value(mesh, beta_reduction->maximum_raw_defect,
-            "EQMOM kinetic Beta reduction raw defect");
-        collective_detail::require_uniform_value(mesh, beta_reduction->maximum_central_defect,
-            "EQMOM kinetic Beta reduction central defect");
+        collective_detail::require_uniform_value(
+            mesh, beta_reduction->maximum_raw_defect, "EQMOM kinetic Beta reduction raw defect");
+        collective_detail::require_uniform_value(
+            mesh, beta_reduction->maximum_central_defect, "EQMOM kinetic Beta reduction central defect");
     }
 
     std::optional<Import> cell_import, face_import;
     const auto& comm = *mesh.owned_cell_map()->getComm();
     EqmomTransportResult result;
-    EqmomBudgetSnapshot stage_budget, next_budget;
-    const auto* predecessor_budget = &initial_budget;
+    EqmomStockRows stage_budget, next_budget;
+    auto* predecessor_budget = &initial_budget;
     std::optional<EqmomExpandedLayout> layout;
     std::optional<PacketLayout> packet_layout;
     std::optional<Exchange> trace_exchange, speed_exchange, packet_exchange;
@@ -731,7 +744,7 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
     std::vector<unsigned char> occupied_receipts;
     bool skip_zero_packets = true;
     std::vector<Sum> stage_reduction, interval_reduction;
-    std::vector<std::vector<double>> remainders;
+    std::vector<CellUpdate> updates;
     const auto accepted_volume = planar ? planar->accepted_material_volumes : std::span<const double>{};
     const auto escape_faces =
         planar ? planar->escape_faces.value_or(std::span<const unsigned char>{}) : std::span<const unsigned char>{};
@@ -758,13 +771,13 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
     double remaining = duration_s;
     while (remaining > 0)
     {
-        if (result.euler_stages >= options.max_substeps)
-            throw std::runtime_error("EQMOM kinetic transport exhausted its substep cap.");
         const EqmomStageGeometry geometry(mesh, planar, duration_s, remaining);
         int local_capacity = 0;
         collective_detail::collective_local_validation(mesh, "EQMOM kinetic donor recovery and sample slip",
             [&]
             {
+                if (result.euler_stages >= options.max_substeps)
+                    throw std::runtime_error("EQMOM kinetic transport exhausted its substep cap.");
                 const auto execution = acquire_mesh_execution(mesh);
                 for (size_t c = 0; c < local.size(); ++c)
                 {
@@ -817,7 +830,7 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
                     packet_exchange.emplace(*face_import, directions * packet_layout->columns);
                     occupied_receipts.resize(mesh.num_owned_faces() * directions);
                     receipts.resize(occupied_receipts.size() * packet_layout->columns);
-                    remainders.resize(fields.cells.size());
+                    updates.resize(fields.cells.size());
                     if (fields.native_pressure_receipts)
                         pressure.resize(mesh.num_owned_faces());
                 }
@@ -851,7 +864,8 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
             });
         double limit = 0;
         Teuchos::reduceAll(comm, Teuchos::REDUCE_MIN, 1, &local_limit, &limit);
-        double h = select_eqmom_substep(remaining, limit);
+        auto interval = select_eqmom_substep(comm, remaining, limit);
+        auto& [h, next_remaining] = interval;
         for (;;)
         {
             std::array<double, 2> local_checks{}, checks{};
@@ -860,7 +874,7 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
                 {
                     bool exceeds_cap = false;
                     local_checks[0] =
-                        reserve_samples(mesh, local, speeds, capacity, h, options.cfl, remainders, exceeds_cap);
+                        reserve_samples(mesh, local, speeds, capacity, h, options.cfl, updates, exceeds_cap);
                     local_checks[1] = exceeds_cap ? 1. : 0.;
                 });
             Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, int(checks.size()), local_checks.data(), checks.data());
@@ -869,10 +883,7 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
                 result.maximum_cfl = std::max(result.maximum_cfl, checks[0]);
                 break;
             }
-            const double refined = select_eqmom_substep(remaining, .5 * h);
-            if (refined >= h)
-                throw std::runtime_error("EQMOM kinetic joint reservation has no representable smaller substep.");
-            h = refined;
+            interval = select_eqmom_substep(comm, remaining, std::nextafter(h, 0.));
         }
 
         std::vector<std::vector<double>> escaped;
@@ -891,30 +902,32 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
             [&]
             {
                 std::ranges::fill(stage_reduction, Sum{});
-                apply_packets(mesh, result.state, *layout, *packet_layout, local, remainders, packet_exchange->read(),
-                    geometry, *predecessor_budget, beta_reduction, stage_reduction);
-                // Budget the represented endpoint after compact packing and any certified reduction.
+                prepare_packet_updates(mesh, result.state, *layout, *packet_layout, local, updates,
+                    packet_exchange->read(), geometry, *predecessor_budget, beta_reduction, stage_reduction);
+                // Retain the preceding compact stocks through all commits so both budget operands
+                // can be certified under the mode left by the last callback.
+                predecessor_budget->refresh(result.state);
+                for (size_t c = 0; c < local.size(); ++c)
+                    if (auto& endpoint = updates[c].endpoint)
+                    {
+                        result.state.cells[c] = std::move(*endpoint);
+                        endpoint.reset();
+                    }
                 next_budget.capture(result.state);
                 result.substep_durations_s.push_back(h);
             });
-        check_eqmom_budget(mesh, *predecessor_budget, next_budget, escaped, stage_reduction);
+        check_eqmom_budget(mesh, predecessor_budget->stocks, next_budget.stocks, escaped, stage_reduction);
         std::swap(stage_budget, next_budget);
         predecessor_budget = &stage_budget;
         for (std::size_t k = 0; k < stage_reduction.size(); ++k)
             interval_reduction[k].append(stage_reduction[k]);
         ++result.euler_stages;
-        remaining -= h;
+        remaining = next_remaining;
     }
     std::vector<std::vector<double>> escaped;
     collective_detail::collective_local_validation(mesh, "EQMOM kinetic interval receipts",
         [&]
         {
-            if (predecessor_budget == &initial_budget)
-            {
-                // Even a wholly empty interval must check the returned material work volume independently.
-                stage_budget.capture(result.state);
-                predecessor_budget = &stage_budget;
-            }
             publish_receipts(
                 result, *layout, *packet_layout, receipts, occupied_receipts, skip_zero_packets, escape_faces, escaped);
             for (size_t f = 0; f < pressure.size(); ++f)
@@ -922,8 +935,11 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
                 result.owned_faces[f].integrated_theta = pressure[f][0].value();
                 result.owned_faces[f].integrated_slip_volume_m3 = pressure[f][1].value();
             }
+            initial_budget.refresh(fields, accepted_volume);
+            // An empty interval leaves stage_budget uncaptured, so refresh checks the returned work volume too.
+            stage_budget.refresh(result.state);
         });
-    check_eqmom_budget(mesh, initial_budget, *predecessor_budget, escaped, interval_reduction);
+    check_eqmom_budget(mesh, initial_budget.stocks, stage_budget.stocks, escaped, interval_reduction);
     if (fields.native_pressure_receipts)
         result.local_reduction_changes = std::move(interval_reduction);
     return result;

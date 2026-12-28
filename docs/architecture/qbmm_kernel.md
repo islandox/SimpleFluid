@@ -41,6 +41,8 @@ Moment representations, inversion, quadrature, restricted source measures, and B
 
 `EqmomPopulationSchema` binds one fixed-composition dispersed family to ordered supports in physical kg using finite Beta segments and an optional unbounded ShiftedGamma tail. On the standard contiguous layout each internal cut belongs to its right segment. A positive lower minimum may own an atom, an open zero endpoint excludes massless bubbles, and a finite upper cap requires an outlet.
 
+The schema copies segment specifications into its own storage before deriving the layout and canonical bytes. Gaussian quadrature checks the segment order against its fixed scratch capacity before forming a continuous rule.
+
 An ordered chain can mix hard cuts and smooth overlaps. A smooth join requires cubic coordinates on both adjacent segments. Lower and upper kg endpoints increase strictly, joins cover the family support, and a segment's upper cut can reach the lower cut two segments ahead. These conditions admit touching bands and exclude three-way interior overlap. Supply kg endpoints directly or call `make_eqmom_overlapping_segments(segments, fractions)` with one lower-root fraction per join. Each fraction scales the preceding Beta's upper root. A fraction of one copies its exact upper kg cut. The two-segment overload defaults to `0.75`. Use `segment_supports_mass` for labeled samples. `owning_segment` assigns unlabeled initialization and legacy pivots by the original upper cuts, with the cut itself assigned to the segment on its right.
 
 ### Coordinates and Native Stock

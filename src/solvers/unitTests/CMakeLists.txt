@@ -12,6 +12,14 @@ list(FILTER TEST_SOURCES EXCLUDE REGEX
 list(FILTER TEST_SOURCES EXCLUDE REGEX
      ".*/testDICPreconditionerMultiRank\\.cc$")
 list(FILTER TEST_SOURCES EXCLUDE REGEX ".*/testEqmomNodePreview[.]cc$")
+set(eqmom_test_recovery_sources
+  ../../MoM/EqmomCapillaryThermodynamics.cc
+  ../../MoM/QbmmCapillaryThermodynamics.cc
+  ../../MoM/quadratures/EqmomBetaReduction.cc
+  ../../MoM/quadratures/EqmomInversion.cc
+  ../../MoM/quadratures/details/EqmomCenteredInversion.cc
+  ../../MoM/quadratures/details/EqmomCubicBeta1.cc
+  ../details/LowMachEqmomMass.cc)
 if(MPI_CXX_FOUND)
   add_executable(testEqmomNodePreview testEqmomNodePreview.cc ../../MoM/details/EqmomNodePreview.cc)
   target_link_libraries(testEqmomNodePreview PRIVATE SimpleFluid::Solvers GTest::gtest Threads::Threads)
@@ -45,17 +53,19 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
   if(TEST_NAME STREQUAL "testLowMachEqmomTransport")
     # The private transport sources call the same image-local EQMOM recovery as the solver.
     target_sources(${TEST_NAME} PRIVATE
-      ../../MoM/EqmomCapillaryThermodynamics.cc
-      ../../MoM/quadratures/EqmomBetaReduction.cc
-      ../../MoM/quadratures/EqmomInversion.cc
-      ../../MoM/quadratures/details/EqmomCenteredInversion.cc
-      ../../MoM/quadratures/details/EqmomCubicBeta1.cc
+      ${eqmom_test_recovery_sources}
       ../details/LowMachEqmomState.cc
-      ../details/LowMachEqmomMass.cc
       ../details/LowMachEqmomImplicitTransport.cc
       ../details/LowMachEqmomKineticTransport.cc
       ../details/LowMachEqmomLinearTransport.cc)
     set_source_files_properties(testLowMachEqmomTransport.cc PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+  endif()
+  if(TEST_NAME STREQUAL "testLowMachEqmomNativeLoop")
+    # Exercise the final recovered phase viscosity without exporting a test entry point.
+    target_sources(${TEST_NAME} PRIVATE
+      ${eqmom_test_recovery_sources}
+      ../../MoM/EqmomThermalReplay.cc
+      ../details/LowMachEqmomNativeThermal.cc)
   endif()
   if(TEST_NAME STREQUAL "testLowMachQbmmKineticTransport")
     # Use the production operator with prescribed fluxes and exact donor traces.

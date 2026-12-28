@@ -20,6 +20,7 @@ namespace
 {
 using Sum = detail::CompensatedSum<double>;
 using qbmm_capillary_detail::CapillaryPressurePoints;
+using qbmm_capillary_detail::observe_rounding;
 
 constexpr double epsilon = std::numeric_limits<double>::epsilon();
 constexpr double minimum_stability_margin = 1e-12;
@@ -154,17 +155,23 @@ bool resolved_root(const PressureSample& sample)
 
 PressureSample solve_pressure(const MixtureThermodynamics& gas, std::span<const double> fractions, double mass,
     double temperature, double carrier_pressure, double sigma, CaloricPressureInterval interval,
-    std::optional<double> pressure_seed, CapillaryPressurePoints* cache = nullptr)
+    std::optional<double> pressure_seed, CapillaryPressurePoints* cache = nullptr, int* rounding = nullptr)
 {
+    const auto evaluate_gas = [&](double q)
+    {
+        auto point = gas.evaluate(temperature, q, fractions);
+        observe_rounding(rounding);
+        return point;
+    };
     const auto evaluate = [&](double q, CapillaryPressurePoints::Entry* entry)
     {
         if (!entry || (entry->pressure != 0 && entry->pressure != q))
-            return make_pressure_sample(gas.evaluate(temperature, q, fractions), mass, q, carrier_pressure, sigma);
+            return make_pressure_sample(evaluate_gas(q), mass, q, carrier_pressure, sigma);
         // Fill once. Live bracket samples borrow the entry until the
         // resolved node takes its own complete copy of the EOS point.
         if (entry->pressure == 0)
         {
-            entry->point = gas.evaluate(temperature, q, fractions);
+            entry->point = evaluate_gas(q);
             entry->pressure = q;
         }
         return make_pressure_sample({}, mass, q, carrier_pressure, sigma, entry);
@@ -322,7 +329,7 @@ void validate_zero_tension_pressure(double pressure, CaloricPressureInterval int
 QbmmCapillaryNodeState solve_node(const MixtureThermodynamics& gas, std::span<const double> mole_fractions,
     const SurfaceTensionLaw& surface_tension, double mass_kg, double count, double temperature_K,
     double carrier_pressure_pa, QbmmCapillaryBranchOptions branch, QbmmCapillaryEnergyBasis basis,
-    CapillaryPressurePoints* cache)
+    CapillaryPressurePoints* cache, int* rounding = nullptr)
 {
     validate_qbmm_capillary_energy_basis(basis);
     if (!positive(mass_kg) || !positive(count))
@@ -331,10 +338,12 @@ QbmmCapillaryNodeState solve_node(const MixtureThermodynamics& gas, std::span<co
     validate_mole_fractions(gas, mole_fractions);
     const auto interval = pressure_interval(gas, carrier_pressure_pa, branch);
     const auto tension = surface_tension.evaluate(temperature_K);
+    observe_rounding(rounding);
     if (tension.sigma_N_per_m == 0)
     {
         validate_zero_tension_pressure(carrier_pressure_pa, interval);
         auto point = gas.evaluate(temperature_K, carrier_pressure_pa, mole_fractions);
+        observe_rounding(rounding);
         auto sample = make_pressure_sample(std::move(point), mass_kg, carrier_pressure_pa, carrier_pressure_pa, 0);
         return node_state(std::move(sample), mass_kg, count, carrier_pressure_pa, tension);
     }
@@ -343,7 +352,7 @@ QbmmCapillaryNodeState solve_node(const MixtureThermodynamics& gas, std::span<co
     if (cache && std::fegetround() != FE_TONEAREST)
         cache = nullptr;
     auto sample = solve_pressure(gas, mole_fractions, mass_kg, temperature_K, carrier_pressure_pa,
-        tension.sigma_N_per_m, interval, branch.pressure_seed_pa, cache);
+        tension.sigma_N_per_m, interval, branch.pressure_seed_pa, cache, rounding);
     return node_state(std::move(sample), mass_kg, count, carrier_pressure_pa, tension);
 }
 } // namespace
@@ -360,6 +369,15 @@ QbmmCapillaryNodeState solve_qbmm_capillary_node(const MixtureThermodynamics& ga
 {
     return solve_node(gas, mole_fractions, surface_tension, mass_kg, count, temperature_K, carrier_pressure_pa, branch,
         basis, nullptr);
+}
+
+QbmmCapillaryNodeState qbmm_capillary_detail::solve_node_with_rounding_check(const MixtureThermodynamics& gas,
+    std::span<const double> mole_fractions, const SurfaceTensionLaw& surface_tension, double mass, double count,
+    double temperature, double carrier_pressure, const QbmmCapillaryBranchOptions& branch,
+    QbmmCapillaryEnergyBasis basis, int* rounding)
+{
+    return solve_node(gas, mole_fractions, surface_tension, mass, count, temperature, carrier_pressure, branch, basis,
+        nullptr, rounding);
 }
 
 qbmm_capillary_detail::CapillaryGasSamples::CapillaryGasSamples(

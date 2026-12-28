@@ -47,9 +47,10 @@ SIMPLEFLUID_SOLVERS_LOCAL void compact_native_replay(
     const EqmomPopulationSchema& schema, std::shared_ptr<const EqmomSubstepReplayRecord>& record, ReplayWindow& window);
 
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomCapillaryEquilibriumState solve_eqmom_capillary_equilibrium(
-    const EqmomCapillaryEquilibriumInput& input, double carrier_pressure_pa, EquilibriumControls controls);
+    const EqmomCapillaryEquilibriumInput& input, double carrier_pressure_pa, EquilibriumControls controls,
+    int* rounding = nullptr);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
     const EqmomThermalReplayConfig& config, const EqmomCellThermalInput& input, double carrier_pressure_pa,
-    ReplayControls controls);
+    ReplayControls controls, int* final_rounding = nullptr);
 } // namespace eqmom_thermal_detail
 } // namespace SimpleFluid::Reacting

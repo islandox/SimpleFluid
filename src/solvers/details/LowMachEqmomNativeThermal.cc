@@ -5,6 +5,7 @@
 
 #include "MoM/EqmomThermalReplay.hh"
 #include "MoM/details/EqmomCaloricRangeError.hh"
+#include "MoM/details/QbmmCapillaryGasSamples.hh"
 #include "materials/PartialMolarEnthalpy.hh"
 #include "solvers/details/LowMachEqmomNativeSources.hh"
 #include "solvers/details/LowMachEqmomState.hh"
@@ -351,7 +352,7 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
     result.viscosities.resize(count);
     result.caloric_scales.resize(count);
     result.replay_external_energy.resize(count);
-    const int rounding = std::fegetround();
+    int rounding = std::fegetround();
     // Each pressure probe owns source-free stocks and borrows the immutable receipt chain otherwise.
     std::vector<std::optional<SourceStock>> owned_stocks(sources ? 0 : count);
     std::vector<const SourceStock*> stocks(count);
@@ -437,7 +438,7 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
             conditioned_total_energy.value_or(energy.value()), work_volume.value(),
             [&](double, double) { return EqmomEnergySource{external_energy.value(), external_tangent.value(), 0}; }};
         auto evaluated = eqmom_thermal_detail::evaluate_eqmom_thermal_replay(
-            config, input, pressure, {others.closures, seed, false});
+            config, input, pressure, {others.closures, seed, false}, a == last_primary ? &rounding : nullptr);
         seed = evaluated.final.temperature_K;
         if (!temperature_resolution.empty())
         {
@@ -460,8 +461,9 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
         result.replay_external_energy[a] = evaluated.external_energy_J;
         apply_equilibrium(result.cell, result.volumes, others, a, evaluated.final, after);
         stocks[a] = &after;
-        // Only the final primary is guaranteed to have been sampled at the returned common temperature.
-        if (a == last_primary)
+        // Only the last primary has been sampled at the final common temperature. An earlier provider can
+        // change rounding and a later provider can restore it, so retain only a sample with stable arithmetic.
+        if (a == last_primary && rounding >= 0)
             final_sample = make_phase_sample(evaluated.final.family);
         result.volume = evaluated.final.total_volume_m3;
         result.derivative = -evaluated.final.compressibility_m3_per_Pa;
@@ -475,7 +477,8 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
         phase.moles = cell.phases[a].moles;
         if (!temperature_resolution.empty())
             temperature_resolution[a] = phase.temperature > 0 ? radius : 0.;
-        const bool reuse = a == last_primary && rounding >= 0 && rounding == std::fegetround() &&
+        qbmm_capillary_detail::observe_rounding(&rounding);
+        const bool reuse = a == last_primary && rounding >= 0 &&
                            (!sources || exact_final_stock(*family(options, a), result.cell, a, *stocks[a]));
         const auto physical = reuse ? phase_caloric(final_sample, phase.temperature, phase.absolute_pressure)
                                     : sample_accepted_phase(result.cell, options, a);

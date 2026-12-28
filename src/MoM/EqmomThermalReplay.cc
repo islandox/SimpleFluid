@@ -1354,7 +1354,8 @@ void update_stocks(std::vector<double>& family, std::vector<PhaseThermalState>& 
 
 EqmomCapillaryEquilibriumState equilibrium(const EqmomThermalReplayConfig& config, const EqmomCellThermalInput& input,
     const EqmomFrozenThermalStock& stock, std::span<const PhaseThermalState> phases, const ExternalEnergy& external,
-    double pressure, std::optional<double> seed, std::span<const EqmomEquilibriumPhaseClosure> other_phase_closures)
+    double pressure, std::optional<double> seed, std::span<const EqmomEquilibriumPhaseClosure> other_phase_closures,
+    int* rounding = nullptr)
 {
     EqmomCapillaryEquilibriumInput trial{config.schema, stock.number, stock.species_moles, stock.moments, stock.rule,
         config.gas, config.surface_tension, phases, input.advected_energy_J, input.work_volume_m3};
@@ -1375,7 +1376,7 @@ EqmomCapillaryEquilibriumState equilibrium(const EqmomThermalReplayConfig& confi
     trial.basis = config.basis;
     trial.temperature_bracket_K = config.temperature_bracket_K;
     trial.temperature_seed_K = seed;
-    return eqmom_thermal_detail::solve_eqmom_capillary_equilibrium(trial, pressure, {other_phase_closures});
+    return eqmom_thermal_detail::solve_eqmom_capillary_equilibrium(trial, pressure, {other_phase_closures}, rounding);
 }
 } // namespace
 
@@ -1486,7 +1487,7 @@ void eqmom_thermal_detail::compact_native_replay(
 }
 
 EqmomThermalReplayEvaluation eqmom_thermal_detail::evaluate_eqmom_thermal_replay(const EqmomThermalReplayConfig& config,
-    const EqmomCellThermalInput& input, double carrier_pressure_pa, ReplayControls controls)
+    const EqmomCellThermalInput& input, double carrier_pressure_pa, ReplayControls controls, int* final_rounding)
 {
     validate_config(config, input);
     const auto& schema = config.schema;
@@ -1647,8 +1648,8 @@ EqmomThermalReplayEvaluation eqmom_thermal_detail::evaluate_eqmom_thermal_replay
         moments->moments, input.successor.moments.moments, "EQMOM replay final moments do not match the successor.");
     match_stocks(
         input.successor.species_moles, family, "EQMOM replay species packets do not recover final native stock.");
-    result.final = equilibrium(
-        config, input, input.successor, phases, external, carrier_pressure_pa, seed, controls.other_phase_closures);
+    result.final = equilibrium(config, input, input.successor, phases, external, carrier_pressure_pa, seed,
+        controls.other_phase_closures, final_rounding);
     result.external_energy_J = external.value.value();
     result.external_energy_pressure_tangent = external.tangent.value();
     return result;

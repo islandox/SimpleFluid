@@ -7,6 +7,7 @@
 #include "solvers/LowMachMixtureSolver.hh"
 #include "utils/CompensatedSum.hh"
 
+#include <cfenv>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -170,6 +171,28 @@ private:
     std::vector<double> d_channels;
 };
 
+// Rows belong to the represented compact stock. Reuse them only at the
+// rounding mode used for the callback-free unpack and inversion.
+struct SIMPLEFLUID_SOLVERS_LOCAL EqmomStockRows
+{
+    EqmomBudgetSnapshot stocks;
+    int rounding = -1;
+
+    [[nodiscard]] bool usable_at(int mode) const noexcept { return mode >= 0 && mode == rounding; }
+
+    void capture(const EqmomTransportFieldState& fields, std::span<const double> work_origin = {})
+    {
+        stocks.capture(fields, work_origin);
+        rounding = std::fegetround();
+    }
+
+    void refresh(const EqmomTransportFieldState& fields, std::span<const double> work_origin = {})
+    {
+        if (!usable_at(std::fegetround()))
+            capture(fields, work_origin);
+    }
+};
+
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL int checked_eqmom_count(std::size_t size);
 SIMPLEFLUID_SOLVERS_LOCAL void sum_eqmom_budget(
     const Teuchos::Comm<int>& comm, std::span<const double> local, std::span<double> global);
@@ -190,5 +213,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void validate_eqmom_transport(const Mesh& mesh, const 
 SIMPLEFLUID_SOLVERS_LOCAL void check_eqmom_budget(const Mesh& mesh, const EqmomBudgetSnapshot& before,
     const EqmomBudgetSnapshot& after, std::span<const std::vector<double>> escaped,
     std::span<const detail::CompensatedSum<double>> reduction_changes);
-[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL double select_eqmom_substep(double remaining, double limit);
+/** Given an agreed interval and global limit, return the common duration and residual interval. */
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 2> select_eqmom_substep(
+    const Teuchos::Comm<int>& comm, double remaining, double limit);
 } // namespace SimpleFluid::Reacting::eqmom_transport_detail

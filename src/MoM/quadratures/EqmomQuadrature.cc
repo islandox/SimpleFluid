@@ -219,12 +219,14 @@ EqmomQuadratureRule build_eqmom_quadrature(
             {
                 if (!std::isfinite(component.weight) || component.weight <= 0 || !std::isfinite(component.width) ||
                     component.width <= 0 || !std::isfinite(component.local_mean) || component.local_mean <= 0 ||
-                    (bounded && component.local_mean >= 1) || spec.quadrature_order == 0)
+                    (bounded && component.local_mean >= 1))
                     throw std::invalid_argument("EQMOM secondary quadrature has invalid kernel parameters.");
-                // Schema validation bounds the order. Only the active entries are written and consumed.
+                const auto order = spec.quadrature_order;
+                if (order == 0 || order > EqmomPopulationSchema::max_quadrature_order)
+                    throw std::invalid_argument("Invalid EQMOM secondary quadrature order.");
                 std::array<double, EqmomPopulationSchema::max_quadrature_order> nodes, amplitudes;
-                auto diagonal = std::span{nodes}.first(spec.quadrature_order);
-                auto first = std::span{amplitudes}.first(spec.quadrature_order);
+                auto diagonal = std::span{nodes}.first(order);
+                auto first = std::span{amplitudes}.first(order);
                 const double scale = gaussian_rule(spec, component, diagonal, first);
                 int weight_exponent = 0;
                 const double weight_mantissa = dyadic_fraction(component.weight, &weight_exponent);

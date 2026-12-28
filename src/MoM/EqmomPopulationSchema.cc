@@ -28,7 +28,6 @@ using eqmom_coordinate_detail::Sum;
 constexpr double composition_tolerance = 64 * std::numeric_limits<double>::epsilon();
 constexpr double packing_tolerance = 256 * std::numeric_limits<double>::epsilon();
 
-
 bool agrees(double lhs, double rhs, double tolerance)
 {
     if (!std::isfinite(lhs) || !std::isfinite(rhs))
@@ -132,12 +131,13 @@ EqmomCompactShapeState pack_atoms(const EqmomPopulationSchema& schema, double nu
 }
 } // namespace
 
+// A moved input vector can still have caller-held element references.
 EqmomPopulationSchema::EqmomPopulationSchema(std::shared_ptr<const SpeciesCatalog> catalog,
     std::uint64_t catalog_fingerprint, std::string population, std::string_view phase_identity, bool dispersed_phase,
     double mass_scale_kg, std::vector<EqmomMassFraction> fractions, std::vector<EqmomSegmentSpec> segments,
     EqmomLowerBoundaryPolicy lower, EqmomUpperBoundaryPolicy upper, EqmomClosureVersions versions)
     : d_catalog(std::move(catalog)), d_population(std::move(population)), d_mass_scale(mass_scale_kg),
-      d_segments(std::move(segments)), d_lower(lower), d_upper(upper), d_versions(versions)
+      d_segments(segments), d_lower(lower), d_upper(upper), d_versions(versions)
 {
     require(d_catalog && d_catalog->fingerprint() == catalog_fingerprint,
         "EQMOM catalog fingerprint must match the host catalog.");
@@ -487,10 +487,7 @@ EqmomExpandedMoments unpack_and_certify(const EqmomPopulationSchema& schema, dou
     const auto p = coordinate.native_mass_slot();
     const double physical_residual = residual.value.value();
     auto pivot_block = expanded.segment(schema, j);
-    const auto reject = [&](const char* why)
-    {
-        unresolved_mass(j, p, why, physical_residual, residual);
-    };
+    const auto reject = [&](const char* why) { unresolved_mass(j, p, why, physical_residual, residual); };
     if (!std::isfinite(physical_residual))
         reject("is negative or nonfinite");
     double mass_condition = 0;

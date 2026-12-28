@@ -336,8 +336,7 @@ TEST(LowMachEqmomTransportTest, KineticCommitAuditsOptInReductionOfAnUnresolvedB
         for (std::size_t k = 0; k < moments.moments.size(); ++k)
         {
             moments.moments[k] = order;
-            order *= std::fma(static_cast<double>(k), width, mean[side]) /
-                     std::fma(static_cast<double>(k), width, 1.);
+            order *= std::fma(static_cast<double>(k), width, mean[side]) / std::fma(static_cast<double>(k), width, 1.);
         }
         problem.set(c, moments, reference_temperature, {}, {static_cast<double>(side), 0., 0.});
     }
@@ -818,7 +817,8 @@ TEST(LowMachEqmomTransportTest, ClosedMinimumDiracCrossesIntoAnEmptyCell)
         {
             const auto center = problem.mesh->cell_centroid(static_cast<LO>(c));
             const auto& cell = result.state.cells[c];
-            const auto moments = eqmom_unpack_moments(*result.state.schema, cell.number, cell.species_moles, cell.shape);
+            const auto moments =
+                eqmom_unpack_moments(*result.state.schema, cell.number, cell.species_moles, cell.shape);
             if (center.y > 1.)
             {
                 EXPECT_EQ(cell.number, 0.);
@@ -868,6 +868,100 @@ struct RestoreEnvironment
     const std::fenv_t& saved;
     ~RestoreEnvironment() { std::fesetenv(&saved); }
 };
+
+TEST(LowMachEqmomTransportTest, KineticCommitUsesTheRoundingModeAtAMassPivotSwitch)
+{
+    std::fenv_t saved;
+    ASSERT_EQ(std::fegetenv(&saved), 0);
+    const RestoreEnvironment restore{saved};
+    ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+
+    Problem problem(cartesian({0., 1., 2.}), {beta(0., 3.), tail(3., 1)});
+    check_ownership(*problem.mesh, 2, 2);
+    auto donor = problem.blank();
+    problem.atom(donor, 1, .5, 2.);
+    auto receiver = problem.blank();
+    // Density 1 - x on [0, 1] gives an omitted first moment of 1/6.
+    for (std::size_t k = 0; k < problem.fields.schema->moment_width(0); ++k)
+        receiver.moments[k] = 1. / ((k + 1) * (k + 2));
+    const auto first_beta_moment = EqmomExpandedLayout(*problem.fields.schema).moment(0, 1);
+    const auto is_receiver = [&](std::size_t c) { return problem.mesh->cell_centroid(static_cast<LO>(c)).x > 1.; };
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+    {
+        problem.set(c, is_receiver(c) ? receiver : donor);
+        if (is_receiver(c))
+        {
+            const auto& cell = problem.fields.cells[c];
+            EXPECT_EQ(cell.shape.omitted_mass_moment_segment, 0u);
+            EXPECT_EQ(expand_eqmom_cell(problem.fields, cell).at(first_beta_moment), 0x1.5555555555555p-3);
+        }
+    }
+
+    EqmomKineticOptions options;
+    options.slip = [](const auto& sample, const auto&)
+    {
+        if (sample.point.segment_index == 0)
+        {
+            EXPECT_EQ(std::fesetround(FE_UPWARD), 0);
+        }
+        return Vector{sample.point.segment_index == 1 ? 1. : 0., 0., 0.};
+    };
+    const auto result = problem.advance(Method::Kinetic, .75, options);
+    EXPECT_EQ(result.euler_stages, 1u);
+    for (std::size_t c = 0; c < result.state.cells.size(); ++c)
+        if (is_receiver(c))
+        {
+            EXPECT_EQ(std::fegetround(), FE_UPWARD);
+            const auto& cell = result.state.cells[c];
+            // The incoming Gamma mass takes the pivot and makes the Beta moment explicit.
+            EXPECT_EQ(cell.shape.omitted_mass_moment_segment, 1u);
+            EXPECT_EQ(expand_eqmom_cell(result.state, cell).at(first_beta_moment), 0x1.5555555555556p-3);
+        }
+}
+
+TEST(LowMachEqmomTransportTest, ExplicitSubstepsAgreeAcrossRoundingModesAndEmptyOwners)
+{
+    std::fenv_t saved;
+    ASSERT_EQ(std::fegetenv(&saved), 0);
+    const RestoreEnvironment restore{saved};
+    for (const bool split : {true, false})
+    {
+        SCOPED_TRACE(split);
+        ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+        // Partition across the face, then rotate the pair so only one rank owns cells.
+        Problem p(split ? cartesian({0., 1., 2.}) : cartesian({0., 1.}, {0., 1., 2.}), {beta(0., 1.)});
+        check_ownership(*p.mesh, 2, split ? 2 : 1);
+        const auto donor = [split](const Vector& point) { return (split ? point.x : point.y) < 1.; };
+        auto atom = p.blank();
+        p.atom(atom, 0, .5, .5);
+        for (std::size_t c = 0; c < p.fields.cells.size(); ++c)
+            p.set(c, donor(p.mesh->cell_centroid(static_cast<LO>(c))) ? atom : p.blank());
+        for (const auto face : p.carrier.owned_face_ids())
+            p.flux_between(face, 3., donor);
+
+        const auto comm = p.mesh->owned_cell_map()->getComm();
+        ASSERT_EQ(std::fesetround(comm->getRank() == 0 ? FE_DOWNWARD : FE_UPWARD), 0);
+        // The duration is the upper neighbor of 1/6. The donor must take two
+        // half steps, including when the other rank owns only a vacuum.
+        const auto linear = p.advance(Method::Linear, 0x1.5555555555556p-3);
+        EXPECT_EQ(linear.substep_durations_s, (std::vector<double>{0x1.5555555555556p-4, 0x1.5555555555556p-4}));
+        EXPECT_EQ(linear.euler_stages, 4u);
+
+        for (const auto face : p.carrier.owned_face_ids())
+            p.carrier.set_owned_value(face, 0.);
+        EqmomKineticOptions kinetic;
+        kinetic.cfl = 0x1.8000000000001p-2;
+        kinetic.continuous_normal_speed_bound = [](std::size_t, const Vector&) { return 1.; };
+        // Subtracting the first quarter leaves an inexact remainder. On
+        // rank zero its downward-rounded half meets the speed bound exactly.
+        constexpr double duration = 0x1.0000000000001p+0;
+        const auto result = p.advance(Method::Kinetic, duration, kinetic);
+        EXPECT_EQ(result.substep_durations_s, (std::vector<double>{duration / 4, kinetic.cfl, kinetic.cfl}));
+        EXPECT_EQ(result.euler_stages, 3u);
+        kinetic.max_substeps = 2;
+        EXPECT_THROW((void) p.advance(Method::Kinetic, duration, kinetic), std::runtime_error);
+    }
+}
 
 TEST(LowMachEqmomTransportTest, ImplicitSweepsAgreeAtARoundingBoundaryAndResetEmptyOwners)
 {
@@ -1699,8 +1793,8 @@ TEST(LowMachEqmomTransportTest, PrescribedCarrierCapillarityUsesBetaAndGammaSamp
         gamma[k] = moment;
         moment *= .25 * static_cast<double>(k + 1);
     }
-    const auto rule = build_eqmom_quadrature(
-        *problem.fields.schema, moments, invert_eqmom_moments(*problem.fields.schema, moments));
+    const auto rule =
+        build_eqmom_quadrature(*problem.fields.schema, moments, invert_eqmom_moments(*problem.fields.schema, moments));
     ASSERT_GT(rule.segment(0).size(), 1u);
     ASSERT_GT(rule.segment(1).size(), 1u);
 
@@ -1750,8 +1844,8 @@ TEST(LowMachEqmomTransportTest, PrescribedCarrierCapillarityUsesBetaAndGammaSamp
         {
             const auto& receipt = result.owned_faces.at(problem.carrier.owned_row(f));
             const bool forward = problem.mesh->face_area_vector(f).x > 0.;
-            EXPECT_NEAR((forward ? receipt.forward : receipt.backward).material_volume_m3,
-                expected_packet_volume, 4e-13 * expected_packet_volume);
+            EXPECT_NEAR((forward ? receipt.forward : receipt.backward).material_volume_m3, expected_packet_volume,
+                4e-13 * expected_packet_volume);
             EXPECT_EQ((forward ? receipt.backward : receipt.forward).material_volume_m3, 0.);
         }
     for (std::size_t c = 0; c < result.state.cells.size(); ++c)

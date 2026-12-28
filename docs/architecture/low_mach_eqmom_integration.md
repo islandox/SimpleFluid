@@ -128,10 +128,20 @@ use the same fixed buffers and communicator. Ranks take the maximum
 of the three residuals separately, including the normalized global
 budget error, so a rounding difference cannot split the stop decision.
 
+Explicit kinetic and linear transport take the minimum of the local CFL
+limits. When subdivision is needed, rank zero broadcasts the binary64
+substep and remaining duration together. All ranks, including empty
+owners, use the same pair for stage geometry, refinement and termination.
+An unrepresentable subdivision or exhausted cap rejects the interval
+collectively.
+
 Kinetic transport retains the certified initial channels and work volume
 for the interval budget. Each active stage reads its immutable starting
 rows, then certifies new rows from the compact endpoint after any admitted
-Beta reduction. Stage and interval checks each use their own escape and
+Beta reduction. A change of rounding mode or an unknown mode requires
+fresh expansion before a cell update and fresh certification of both
+budget operands under the active mode. The initial rows retain the
+accepted work volume. Stage and interval checks each use their own escape and
 projection receipts. An empty interval still checks the returned work
 volume against the accepted origin. The rows are local to this advance.
 
@@ -352,6 +362,8 @@ Wire `evaluate_eqmom_thermal_replay` (`src/MoM/EqmomThermalReplay.hh`) into `Low
      a source endpoint this requires identical count, compact shape, moles
      and unpacked moments, plus the native mass certificate. A mismatch or
      a changed or unknown rounding mode triggers canonical resampling.
+     A later provider restoring the entry mode cannot undo an observed
+     change during the final equilibrium evaluation.
      Earlier families are sampled at the final common temperature.
 2. **Exact Moment & Material Conservation Gate**:
    - In addition to existing species, mass, count, energy/pressure-work, and physical momentum checks, verify global closed-domain conservation of **every native segment channel**, including $Z$ for cubic Beta1, across all owned cells:

@@ -26,7 +26,6 @@ namespace
 using Sum = SimpleFluid::detail::CompensatedSum<double>;
 constexpr double epsilon = std::numeric_limits<double>::epsilon();
 
-
 SIMPLEFLUID_SOLVERS_LOCAL bool finite_vector(const Vector& u)
 {
     return std::isfinite(u.x) && std::isfinite(u.y) && std::isfinite(u.z);
@@ -248,8 +247,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void validate_eqmom_planar_topology(const Mesh& mesh, 
                     // An axial kinetic trial treats the full-ring seam as an ordinary
                     // two-donor face, with no periodic reconstruction stencil.
                     require(!native.indexer().periodic_dimensions[axis] ||
-                            (std::same_as<std::remove_cvref_t<decltype(native)>, Mesh::Cylindrical> &&
-                                allow_cylindrical_azimuth && axis == Mesh::Cylindrical::THETA),
+                                (std::same_as<std::remove_cvref_t<decltype(native)>, Mesh::Cylindrical> &&
+                                    allow_cylindrical_azimuth && axis == Mesh::Cylindrical::THETA),
                         "EQMOM planar transport requires closed native topology.");
             if constexpr (requires { native.indexer().axial_periodic; })
                 require(!native.indexer().axial_periodic, "EQMOM planar transport requires closed axial topology.");
@@ -334,8 +333,8 @@ EqmomRecoveredCell recover_expanded_cell(const EqmomTransportFieldState& fields,
             {
                 SimpleFluid::detail::binary64::append_product(volumes, sample.weight, node.volume_m3);
                 SimpleFluid::detail::binary64::append_product(energies, sample.weight, node.internal_energy_J);
-                result.samples.push_back({sample, node.radius_m, node.volume_m3, specific_energy * sample.physical_mass_kg,
-                    node.absolute_pressure_pa, cell.temperature_seed_K});
+                result.samples.push_back({sample, node.radius_m, node.volume_m3,
+                    specific_energy * sample.physical_mass_kg, node.absolute_pressure_pa, cell.temperature_seed_K});
             });
         result.volume_m3 = volumes.value();
         result.prescribed_eos_internal_energy_J = energies.value();
@@ -414,8 +413,8 @@ EqmomFamilyCellState commit_eqmom_cell(const EqmomTransportFieldState& fields, c
         if (!inversion.valid())
         {
             const auto transported = canonical;
-            if (eqmom_reduction_detail::apply(schema, result.number, result.species_moles, *beta_reduction,
-                    canonical, result.shape, &inversion))
+            if (eqmom_reduction_detail::apply(
+                    schema, result.number, result.species_moles, *beta_reduction, canonical, result.shape, &inversion))
             {
                 require(reduction_changes.size() == layout.total_channels,
                     "EQMOM shape reduction requires a matching transport budget.");
@@ -638,7 +637,8 @@ void validate_eqmom_transport(const Mesh& mesh, const Face& carrier, const Eqmom
                 if (const auto& escape = planar->escape_faces)
                     require(allow_surface_escape && (!fields.surface_tension || intact) &&
                                 escape->size() == mesh.num_faces(),
-                        "EQMOM escape requires explicit transport, a matching gas-pressure policy and a local cap mask.");
+                        "EQMOM escape requires explicit transport, a matching gas-pressure policy and a local cap "
+                        "mask.");
                 if (has_work_origin)
                     require(planar->accepted_material_volumes.size() == mesh.num_owned_cells() &&
                                 std::ranges::all_of(planar->accepted_material_volumes,
@@ -793,15 +793,26 @@ void check_eqmom_budget(const Mesh& mesh, const EqmomBudgetSnapshot& first, cons
             "EQMOM transport failed an extensive species, segment moment, energy or work-volume budget.");
 }
 
-double select_eqmom_substep(double remaining, double limit)
+std::array<double, 2> select_eqmom_substep(const Teuchos::Comm<int>& comm, double remaining, double limit)
 {
     require(std::isfinite(remaining) && remaining > 0 && limit > 0,
         "EQMOM transport step limit or remaining time is invalid.");
-    double step = remaining;
-    while (step > limit)
-        step *= .5;
-    require(step > 0 && (step >= remaining || remaining - step < remaining),
-        "EQMOM binary64 time subdivision cannot advance the interval.");
-    return step;
+    if (remaining <= limit)
+        return {remaining, 0.};
+
+    // Halving can round at the subnormal boundary, and even an exact halving
+    // sequence can leave an inexact subtraction. Publish both before checking
+    // for failure so every owner takes the same refinement and exit branches.
+    std::array<double, 2> interval{};
+    if (comm.getRank() == 0)
+    {
+        double step = remaining;
+        while (step > limit)
+            step *= .5;
+        interval = {step, remaining - step};
+    }
+    Teuchos::broadcast(comm, 0, 2, interval.data());
+    require(interval[0] > 0 && interval[1] < remaining, "EQMOM binary64 time subdivision cannot advance the interval.");
+    return interval;
 }
 } // namespace SimpleFluid::Reacting::eqmom_transport_detail
