@@ -9,6 +9,8 @@
 #include "parallel/CollectiveAgreement.hh"
 #include "solvers/BelosLinearSolver.hh"
 #include "solvers/details/AssembledPressureOperator.hh"
+#include "solvers/details/LowMachMixtureSolverInternal.hh"
+#include "solvers/details/LowMachVentedSurface.hh"
 #include "utils/CompensatedSum.hh"
 #include <Teuchos_Array.hpp>
 #include <Teuchos_CommHelpers.hpp>
@@ -50,6 +52,10 @@ struct LowMachPressureDriver::Implementation
 
     Teuchos::RCP<Matrix> corrected_matrix(const Equation& equation, const Equation::Closure& closed,
         std::vector<double>& gauge_column, std::vector<double>& gauge_row) const;
+
+    using CapResponse = vented_detail::CoupledStep::CapResponse;
+    Result project(const Equation& equation, const Equation::Input& input, const Equation::Mode& mode,
+        const Equation::State& state, const LinearSolverOptions& options, double tolerance, CapResponse* cap);
 
     explicit Implementation(SP<const Equation::Mesh> grid)
         : mesh(EquationValidation::require_non_null_mesh(std::move(grid), "LowMachPressureDriver")),
@@ -325,22 +331,38 @@ void LowMachPressureDriver::invalidate_numeric_setup()
 LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equation, const Equation::Input& input,
     const Equation::Mode& mode, const Equation::State& state, const LinearSolverOptions& options, double tolerance)
 {
-    using Pack = Equation::Pack;
-    using LO = Pack::local_ordinal_type;
-    using GO = Pack::global_ordinal_type;
-    const auto& mesh = *d->mesh;
-    collective_detail::collective_local_validation(mesh, "Low-Mach pressure solve controls and state",
+    return d->project(equation, input, mode, state, options, tolerance, nullptr);
+}
+
+LowMachPressureDriver::Result LowMachMixtureSolver::Implementation::project_pressure(
+    const LowMachPressureEquation::Input& input, const LowMachPressureEquation::Mode& mode,
+    const vented_detail::Boundary* vented)
+{
+    auto* step = vented ? vented->coupled : nullptr;
+    auto* cap = step && step->screening && vented->heights && vented->heights->full_height ? &step->cap : nullptr;
+    return pressure_driver.d->project(*pressure, input, mode, {trial_flux, mechanical_pressure, u}, options.linear,
+        options.continuity_tolerance, cap);
+}
+
+LowMachPressureDriver::Result LowMachPressureDriver::Implementation::project(const Equation& equation,
+    const Equation::Input& input, const Equation::Mode& mode, const Equation::State& state,
+    const LinearSolverOptions& options, double tolerance, CapResponse* cap)
+{
+    if (cap)
+        cap->fraction = 0.;
+    const auto& grid = *mesh;
+    collective_detail::collective_local_validation(grid, "Low-Mach pressure solve controls and state",
         [&]
         {
             BelosLinearSolver<Pack>::validate_options(options);
-            if (&mesh != &equation.mesh())
+            if (&grid != &equation.mesh())
                 throw std::invalid_argument("Low-Mach pressure driver and equation must share the same mesh.");
-            EquationValidation::require_mesh_match(mesh, state.corrected_carrier_flux, "LowMachPressureDriver");
-            EquationValidation::require_mesh_match(mesh, state.mechanical_pressure, "LowMachPressureDriver");
-            EquationValidation::require_mesh_match(mesh, state.velocity, "LowMachPressureDriver");
+            EquationValidation::require_mesh_match(grid, state.corrected_carrier_flux, "LowMachPressureDriver");
+            EquationValidation::require_mesh_match(grid, state.mechanical_pressure, "LowMachPressureDriver");
+            EquationValidation::require_mesh_match(grid, state.velocity, "LowMachPressureDriver");
             const auto pressures = state.mechanical_pressure.local_read_view();
             const auto velocities = state.velocity.local_read_view();
-            for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
+            for (size_t c = 0; c < grid.num_owned_cells(); ++c)
             {
                 if (!std::isfinite(pressures(c, 0)))
                     throw std::invalid_argument("Nonfinite mechanical pressure.");
@@ -349,7 +371,7 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
                         throw std::invalid_argument("Nonfinite projection velocity.");
             }
         });
-    const auto map = mesh.owned_cell_map();
+    const auto map = grid.owned_cell_map();
     const auto& comm = *map->getComm();
     // On disagreement preserve field-specific diagnostics. The bordered path
     // checks batch controls below. Belos checks them even for a single column.
@@ -357,27 +379,27 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
         options, options.absolute_tolerance, options.max_batch_width, options.multi_rhs_policy);
     const bool uniform = collective_detail::uniform_controls(comm, controls);
     if (!uniform)
-        collective_detail::require_uniform_linear_options(mesh, options, "Pressure");
+        collective_detail::require_uniform_linear_options(grid, options, "Pressure");
 
     auto closed = equation.close(input, mode, tolerance);
-    const auto nc = mesh.num_owned_cells();
+    const auto nc = grid.num_owned_cells();
     Teuchos::RCP<Pack::matrix_type> matrix;
     auto rhs = Teuchos::rcp(new Pack::vector_type(map));
     const double volume_defect = closed.vented ? closed.residuals.global_compatibility_residual : 0.;
     std::vector<double> gauge_coupling, gauge_row;
     int local_nonzero_source = 0;
     const auto gauged = [&](GO row) { return (closed.vented || !closed.reactive) && row == closed.gauge; };
-    invalidate_numeric_setup();
+    solver.notify_operator_values_changed();
     if (closed.corrected)
     {
         if (options.backend == LinearSolverBackend::Cg || options.preconditioner == LinearPreconditioner::DIC ||
             options.preconditioner == LinearPreconditioner::MueLuSymmetric)
             throw std::invalid_argument("Composite skew pressure requires a nonsymmetric linear policy.");
-        matrix = d->corrected_matrix(equation, closed, gauge_coupling, gauge_row);
+        matrix = corrected_matrix(equation, closed, gauge_coupling, gauge_row);
     }
     else
-        matrix = d->orthogonal_matrix(closed, gauge_coupling);
-    collective_detail::collective_local_validation(mesh, "Low-Mach pressure right-hand side",
+        matrix = orthogonal_matrix(closed, gauge_coupling);
+    collective_detail::collective_local_validation(grid, "Low-Mach pressure right-hand side",
         [&]
         {
             auto rhs_values = rhs->getLocalViewHost(Tpetra::Access::OverwriteAll);
@@ -393,7 +415,7 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
                 rhs_values(c, 0) = gauged(row) ? 0 : source;
             }
         });
-    d->correction.owned_data().putScalar(0);
+    correction.owned_data().putScalar(0);
     // Use an L2 residual allowance of one eighth of the physical gate when the
     // RHS alone would demand sub-roundoff accuracy. Recovery checks the original gate.
     Result result;
@@ -407,8 +429,8 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
     {
         if (!uniform)
             collective_detail::require_uniform_batch_options(
-                mesh, options, "Pressure linear batch width", "Pressure linear batch policy");
-        Pack::multi_vector_type sources(map, 3), responses(map, 3);
+                grid, options, "Pressure linear batch width", "Pressure linear batch policy");
+        Pack::multi_vector_type sources(map, cap ? 4 : 3), responses(map, cap ? 4 : 3);
         {
             const auto source = rhs->getLocalViewHost(Tpetra::Access::ReadOnly);
             auto columns = sources.getLocalViewHost(Tpetra::Access::OverwriteAll);
@@ -418,13 +440,21 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
                 columns(c, 0) = source(c, 0);
                 columns(c, 1) = gauge ? 0. : closed.volume_weights[c];
                 columns(c, 2) = gauge_coupling[c];
+                if (cap)
+                    columns(c, 3) = gauge ? 0. : closed.cap_weights[c];
             }
         }
         MultiRhsSolveOptions solve_options;
         solve_options.solver = options;
         solve_options.column_policies = {{options.tolerance, options.absolute_tolerance, result.linear_rhs_norm_floor},
             {options.tolerance, 0., 0.}, {options.tolerance, 0., 0.}};
-        result.linear = d->solver.solve_multi_rhs_from_zero_with_statistics(matrix, sources, responses, solve_options);
+        if (cap)
+            solve_options.column_policies.push_back({options.tolerance, 0., 0.});
+        result.linear = solver.solve_multi_rhs_from_zero_with_statistics(matrix, sources, responses, solve_options);
+        // An optional predictor column cannot veto a valid projection.
+        // No candidate state has been published. Retry from zero without it.
+        if (cap && !result.linear.converged)
+            return project(equation, input, mode, state, options, tolerance, nullptr);
         if (!result.linear.converged)
             throw std::runtime_error("Vented low-Mach pressure failed its grounded true residual gate.");
 
@@ -443,6 +473,9 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
             LinkX,
             LinkY,
             EosW,
+            CapZ,
+            LinkZ,
+            GaugeCap,
             Count
         };
         using SimpleFluid::detail::CompensatedSum;
@@ -458,6 +491,13 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
             const double link = closed.corrected ? gauge_row[c] : gauge_coupling[c];
             sums[LinkX] += link * x;
             sums[LinkY] += link * y;
+            if (cap)
+            {
+                sums[CapZ] += closed.cap_weights[c] * response(c, 3);
+                sums[LinkZ] += link * response(c, 3);
+                if (gauge)
+                    sums[GaugeCap] += closed.cap_weights[c];
+            }
             sums[EosW] += closed.eos_diagonal[c] * w;
             if (gauge)
             {
@@ -468,7 +508,7 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
         std::array<double, Count> local{}, global{};
         for (size_t term = 0; term < Count; ++term)
             local[term] = sums[term].value();
-        Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, int(Count), local.data(), global.data());
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, int(cap ? Count : CapZ), local.data(), global.data());
         if (!std::isfinite(global[CapW]) || global[CapW] <= 0)
             throw std::runtime_error("Vented pressure cap datum cannot be resolved.");
         const double cap_x = global[CapX] / global[CapW];
@@ -480,38 +520,71 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
         if (!std::isfinite(denominator) || denominator <= 0 || !std::isfinite(alpha) ||
             !std::isfinite(closed.residuals.vented_volume_rate_defect))
             throw std::runtime_error("Vented pressure volume mode cannot be resolved.");
-        auto correction = d->correction.owned_data().getLocalViewHost(Tpetra::Access::OverwriteAll);
+        // With H the frozen pressure operator, v the normalized volume
+        // weights and c the cap weights, solve H q + c f = v, c^T q = 0.
+        // The extra grounded column z uses the same border as y. Replacing
+        // the provisional volume mode by a cap rate changes only the next
+        // guess. The physical projection below still uses the original RHS.
+        if (cap)
+        {
+            const double cap_z = global[CapZ] / global[CapW];
+            const double cap_denominator = std::fma(global[EosW], cap_z, global[GaugeCap] + global[LinkZ]);
+            const double fraction = cap_denominator >= denominator ? denominator / cap_denominator : 0.;
+            if (fraction > 0.)
+            {
+                int valid = 1;
+                collective_detail::collective_local_validation(grid, "Coupled cap pressure response",
+                    [&]
+                    {
+                        cap->pressure_per_rate.resize(nc);
+                        for (size_t c = 0; c < nc; ++c)
+                        {
+                            const bool gauge = gauged(map->getGlobalElement(static_cast<LO>(c)));
+                            const double w = gauge ? 1. : response(c, 2);
+                            cap->pressure_per_rate[c] =
+                                (response(c, 1) - fraction * response(c, 3) + w * (fraction * cap_z - cap_y)) /
+                                fraction;
+                            valid &= std::isfinite(cap->pressure_per_rate[c]);
+                        }
+                    });
+                int all_valid = 0;
+                Teuchos::reduceAll(comm, Teuchos::REDUCE_MIN, 1, &valid, &all_valid);
+                if (all_valid)
+                    cap->fraction = fraction;
+            }
+        }
+        auto values = correction.owned_data().getLocalViewHost(Tpetra::Access::OverwriteAll);
         for (size_t c = 0; c < nc; ++c)
         {
             const bool gauge = gauged(map->getGlobalElement(static_cast<LO>(c)));
-            correction(c, 0) =
+            values(c, 0) =
                 gauge ? alpha : std::fma(alpha, response(c, 2), std::fma(-lambda, response(c, 1), response(c, 0)));
         }
     }
     else
     {
-        result.linear = d->solver.solve_with_statistics(
-            matrix, *rhs, d->correction.owned_data(), options, LinearResidualScaling{result.linear_rhs_norm_floor});
+        result.linear = solver.solve_with_statistics(
+            matrix, *rhs, correction.owned_data(), options, LinearResidualScaling{result.linear_rhs_norm_floor});
         if (closed.vented)
         {
             SimpleFluid::detail::CompensatedSum<double> cap_mean;
-            auto correction = d->correction.owned_data().getLocalViewHost(Tpetra::Access::ReadWrite);
+            auto values = correction.owned_data().getLocalViewHost(Tpetra::Access::ReadWrite);
             for (size_t c = 0; c < nc; ++c)
-                cap_mean += closed.cap_weights[c] * correction(c, 0);
+                cap_mean += closed.cap_weights[c] * values(c, 0);
             const double local_cap_mean = cap_mean.value();
             double global_cap_mean = 0;
             Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &local_cap_mean, &global_cap_mean);
             for (size_t c = 0; c < nc; ++c)
-                correction(c, 0) -= global_cap_mean;
+                values(c, 0) -= global_cap_mean;
             closed.residuals.vented_volume_rate_defect = volume_defect;
         }
     }
     if (!result.linear.converged)
         throw std::runtime_error("Low-Mach pressure failed its true residual gate.");
-    d->correction.sync_ghosts();
+    correction.sync_ghosts();
 
-    Equation::FaceField candidate_flux(d->mesh, 0.0, "candidate_low_mach_flux");
-    const auto candidate = equation.recover_candidate(closed, d->correction, state, {candidate_flux, d->gradient});
+    Equation::FaceField candidate_flux(mesh, 0.0, "candidate_low_mach_flux");
+    const auto candidate = equation.recover_candidate(closed, correction, state, {candidate_flux, gradient});
     static_cast<Equation::PhysicalResiduals&>(result) = candidate.residuals;
     {
         auto pressures = state.mechanical_pressure.owned_write_view();

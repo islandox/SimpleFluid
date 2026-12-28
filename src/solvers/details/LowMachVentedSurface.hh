@@ -11,6 +11,11 @@
 #include <optional>
 #include <vector>
 
+namespace SimpleFluid::Reacting::eqmom_native_detail
+{
+struct SourceReceipt;
+}
+
 namespace SimpleFluid::Reacting::vented_detail
 {
 using Flow = LowMachMixtureSolver;
@@ -87,6 +92,13 @@ struct SIMPLEFLUID_SOLVERS_LOCAL HeightSeed
  */
 struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
 {
+    // Frozen pressure response to replacing the distributed volume
+    // defect with a cap sweep. Valid only for the next height proposal.
+    struct CapResponse
+    {
+        double fraction = 0.;
+        std::vector<double> pressure_per_rate;
+    } cap;
     int evaluations = 0;
     double volume_absolute = 0., volume_relative = 0.;
     double level_absolute_volume = 0., level_relative = 0.;
@@ -95,7 +107,10 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
     struct GasResponse
     {
         double pressure = 0., source_mass = 0., specific_volume = 0., slope = 0.;
+        double shutoff_slope = 0.;
         bool occupied = false, forming = false;
+        double update_forming(double p, double source, double mass, double volume, double fixed_compliance,
+            const eqmom_native_detail::SourceReceipt& receipt, const SpeciesCatalog& catalog);
         double update(double p, double source, double mass, double volume, double fixed_compliance, bool producing);
     };
     std::vector<GasResponse> response;

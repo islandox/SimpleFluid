@@ -204,9 +204,10 @@ either direction. On shutoff the remaining bubbles can have very
 different masses and capillary pressures from the lost nuclei.
 
 On the first sample there is no pressure difference. If this sample
-is forming on an existing population and its first substep records
-dissolved film exchange, initialize $B=v m_d/p$, where
-$m_d$ is that species' dissolved mass before the population stage.
+is forming on an existing population, use the first replay record with
+dissolved film exchange, skipping any leading collision stages. Initialize
+$B=v m_d/p$, where $m_d$ is the film species' dissolved mass before the
+entire population stage.
 This is the compliance scale for a dissolved inventory proportional to
 pressure at equilibrium (unit logarithmic sensitivity). It supplies a
 first projection guess without evaluating the rate law again or assuming
@@ -239,27 +240,52 @@ $|s-s_{\rm prev}|>\sqrt{\epsilon}\max(s,s_{\rm prev})$.
 
 Two consecutive zero sources sample only the inactive side. Halve $B$
 while pressure falls back towards activation and clear it otherwise.
-Film exchange can persist above the birth threshold. For two nonforming
-samples with falling, resolved pressure and $B>C_0$, also halve $B$
-if the finite secant has $|b|<B/2$ and
-$v\max(|s|,|s_{\rm prev}|)\le C_0|\Delta p|$. This compares the source
-volumes with compression over the same pressure interval. It preserves
-the full film exchange while avoiding abrupt loss of the activation
-response. The measured volumes, physical continuity target, source
+Film exchange can persist above the birth threshold. Retain the slope
+at shutoff while pressure falls back towards activation. For successive
+nonforming samples with resolved falling pressure, compare the incremental
+film volume $v|s-s_{\rm prev}|$ with $C_0|\Delta p|$. If it fits within
+that compression and the film secant magnitude is below half the retained
+slope, halve the retained slope while it exceeds $C_0$. A steady background
+film transfer cancels in this comparison. Film-only history cannot
+initialize the safeguard. Renewed formation or a pressure rise on the
+inactive branch ends the return sequence.
+
+The measured volumes, physical continuity target, source
 receipts and pressure work use the actual transported and reacted state.
 The next source guess uses the same projected carrier pressure as transport.
 
-On the nearly flat part of a birth law a small pressure increase can
-produce a much smaller secant just before nucleation shuts off. Dropping
-the previous response in one projection can then drive the next pressure
-past the activation threshold. When two consecutive samples are forming,
-pressure rises and $B > C_0$, use
-$\max(b,B/2)$ if $b < \sqrt{B}\sqrt{C_0}$. For positive compliances
-the threshold lies halfway between $B$ and $C_0$ on a logarithmic
-axis. Pressure reversal or a change in birth activity restores the
-ordinary rule. This adjustment affects only the Jacobian.
+For two forming samples with rising pressure and $B>C_0$, bound
+the loss on a flat birth plateau by using $\max(b,B/2)$. The next
+projection can otherwise overshoot the shutoff pressure. If activation
+refines a retained film partition, the secant across that switch also
+contains the change in temporal discretization. Reinitialize the
+dissolved-stock estimate on this new partition. For a positive source
+increment $\Delta s$ use the incremental specific volume
+$v+(v-v_{\rm prev})(m-\Delta s)/\Delta s$ when it lies between
+$v/2$ and $v$, otherwise use $v$. This leaves the source schedule,
+material transfers and convergence comparisons intact.
 
-For a provisional height move after activation, let $C$ be the sum of
+### Height response of a screened column
+
+For full-height motion with active screening, use the pressure operator
+$H$ of the current projection. Write $w$ for the normalized cell volumes
+and $c$ for the cap area fractions accumulated by owner cell. The frozen
+response to replacing a distributed volume defect with a cap sweep solves
+
+$$
+Hq+c f=w,\qquad c^T q=0.
+$$
+
+An additional grounded right-hand side $c$ uses the same border as $w$.
+The resulting fraction $f$ gives $\Delta h=f r/A$. Transfer the pressure
+guess using $q/f$ times the actual cap volume rate change, so a bounded
+or rounded elevation uses the corresponding pressure increment. The
+physical projection still uses the original distributed defect. If the
+additional column fails to converge, repeat the original solve without
+it. A missing or unusable response falls back to the uniform-column
+estimate. These guesses are discarded on pressure-domain rejection.
+
+For the uniform-column estimate, let $C$ be the sum of
 the linearized cell volume susceptibilities in m³/Pa, $M$ the accepted
 mass and $A$ the cap area. Define
 
@@ -279,7 +305,7 @@ Keep this estimate across gas appearance and disappearance. A rejected
 pressure projection clears the response history before the height retry.
 These guesses belong only to the current preview and add no archive state.
 
-When nucleation is localized, the uniform-column estimate can leave a
+When the discrete response is unavailable, the uniform-column estimate can leave a
 sequence of smaller defects on the same side of zero. An extension of
 the screened step is eligible only after a warm transfer and two
 provisional screened projections with positive compliance. At least one
@@ -394,7 +420,8 @@ $$
   \left(\langle x^2\rangle_{\mathrm{cap}}-x^2\right).
 $$
 
-During the pressure-sensitive update, use the last projection and
+During the pressure-sensitive update, use the discrete cap response
+above when available. For its uniform-column fallback,
 replace $x^2/2$ in both terms by
 $(\cosh(kx)-1)/(k\sinh k)$. This gives the same quadratic profile
 in the incompressible limit.

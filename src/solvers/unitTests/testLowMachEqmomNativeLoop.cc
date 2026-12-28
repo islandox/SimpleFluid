@@ -9,6 +9,7 @@
 #include "solvers/details/LowMachEqmomNativeSources.hh"
 #include "solvers/details/LowMachEqmomNativeThermal.hh"
 #include "solvers/details/LowMachSourceStage.hh"
+#include "solvers/details/LowMachVentedSurface.hh"
 #include "solvers/unitTests/CoupledRestartTestSupport.hh"
 #include "solvers/unitTests/EqmomNativeBeta1Fixtures.hh"
 #include "solvers/unitTests/LowMachEqmomNativeFixtures.hh"
@@ -83,6 +84,69 @@ class LowMachEqmomNativeLoop : public testing::Test
         RecordProperty("actual_mpi_ranks", ranks());
     }
 };
+
+TEST_F(LowMachEqmomNativeLoop, RisingPressureBoundsDecayOnAFormingPlateau)
+{
+    // With unit specific volume and unit compression, the resolved secant
+    // drops from 16 to 5. A second projection must keep at least half
+    // the approaching slope even though 5 exceeds the geometric mean 4.
+    vented_detail::CoupledStep::GasResponse response;
+    EXPECT_EQ(response.update(100., 32., 64., 64., 1., true), 0.);
+    EXPECT_EQ(response.update(101., 16., 48., 48., 1., true), 16.);
+    auto falling = response;
+    EXPECT_EQ(response.update(102., 11., 43., 43., 1., true), 8.);
+    EXPECT_EQ(falling.update(100., 21., 53., 53., 1., true), 5.);
+}
+
+TEST_F(LowMachEqmomNativeLoop, FallingPressureRetainsShutoffResponseWithContinuingFilm)
+{
+    using vented_detail::CoupledStep;
+    struct Sample
+    {
+        double pressure, source_mass, specific_volume, fixed_compliance;
+        bool forming;
+    };
+    constexpr std::array samples{
+        Sample{133285.57892862189, 1.0750695376028615e-10, 2.9266780025144508, 1.2867237590921756e-15, true},
+        Sample{133300.34140068589, 4.6881095982469765e-11, 3.7887873402239594, 1.0425089204457733e-15, false},
+        Sample{133299.39879484894, 4.6881290129335194e-11, 3.7888025597593598, 1.0425182127281608e-15, false}};
+    const auto update = [](CoupledStep::GasResponse& response, const Sample& sample)
+    {
+        constexpr double gas_mass = 0x1p-30;
+        return response.update(sample.pressure, sample.source_mass, gas_mass, sample.specific_volume * gas_mass,
+            sample.fixed_compliance, sample.forming);
+    };
+    constexpr double shutoff_slope = 1.2019149880362948e-11;
+    constexpr double film_slope = 7.8037299565235114e-16;
+    const auto& shutoff = samples[1];
+    const auto& falling = samples[2];
+    const double pressure_drop = shutoff.pressure - falling.pressure;
+    const double compression = falling.fixed_compliance * pressure_drop;
+    ASSERT_GT(falling.source_mass * falling.specific_volume, compression);
+    ASSERT_LT(film_slope * pressure_drop, compression);
+
+    CoupledStep::GasResponse response;
+    EXPECT_EQ(update(response, samples[0]), 0.);
+    relative(update(response, shutoff), shutoff_slope, 0., 1e-12);
+    auto response_at_shutoff = response;
+    relative(update(response, falling), shutoff_slope / 2., 0., 1e-12);
+
+    // The same film samples without a preceding shutoff establish only a film secant.
+    CoupledStep::GasResponse film_only;
+    EXPECT_EQ(update(film_only, shutoff), 0.);
+    relative(update(film_only, falling), film_slope, 0., 1e-12);
+
+    // A rise in pressure or a film variation exceeding compression ends retention.
+    const double reverse_slope = film_slope * shutoff.specific_volume / falling.specific_volume;
+    relative(update(response, shutoff), reverse_slope, 0., 1e-12);
+    auto larger_change = falling;
+    larger_change.source_mass = shutoff.source_mass + 1e-13;
+    const double larger_film_slope =
+        larger_change.specific_volume * (larger_change.source_mass - shutoff.source_mass) / pressure_drop;
+    ASSERT_GT(larger_film_slope * pressure_drop, compression);
+    ASSERT_LT(larger_film_slope, shutoff_slope / 2.);
+    relative(update(response_at_shutoff, larger_change), larger_film_slope, 0., 1e-12);
+}
 
 TEST_F(LowMachEqmomNativeLoop, BlendedBetaHasItsOwnGlobalReportSlot)
 {
@@ -1823,10 +1887,46 @@ TEST_F(LowMachEqmomNativeLoop, OverlappingStrangStagesBoundRetainedPacketsAndRep
     const auto trial = coupling.preview(dt);
     check_source_balance(p, trial, before, .25);
     check_capillary_replay(p, trial);
+    ASSERT_TRUE(trial.eqmom_source_receipt());
     for (const auto& row : trial.eqmom_source_receipt()->cells)
     {
         const auto& receipt = row[bubble_phase].value();
         ASSERT_GE(receipt.replay.size(), 6u);
+        ASSERT_EQ(receipt.replay.front()->stage, EqmomReplayStage::FirstCollision);
+        ASSERT_FALSE(receipt.replay.front()->dissolved_film);
+        // Seeding uses the film species' dissolved stock from before the source sweep.
+        constexpr double specific_volume = .25;
+        const auto vapor = p.catalog->index(dissolved_species);
+        ASSERT_GT(receipt.dissolved_predecessor_moles.at(vapor), 0.);
+        const double donor_kg = receipt.dissolved_predecessor_moles[vapor] * p.catalog->species()[vapor].molarMass;
+        vented_detail::CoupledStep::GasResponse response;
+        response.update_forming(initial_pressure, .125, 1., specific_volume, 1e-15, receipt, *p.catalog);
+        relative(response.slope, specific_volume * donor_kg / initial_pressure, 0., 1e-12);
+
+        // A newly refined onset has a different film partition from
+        // the inactive sample. The source jump is not a pressure secant.
+        auto refined = receipt;
+        refined.reused_substep_schedule = true;
+        refined.refinements = 1;
+        vented_detail::CoupledStep::GasResponse onset;
+        onset.update(initial_pressure + 1., .125, .75, .75 * .28125, 1e-15, false);
+        onset.update_forming(initial_pressure, .375, 1., specific_volume, 1e-15, refined, *p.catalog);
+        constexpr double marginal = (.25 - .75 * .28125) / .25;
+        relative(onset.slope, marginal * donor_kg / initial_pressure, 0., 1e-12);
+
+        auto without_film = receipt;
+        without_film.replay.resize(1);
+        vented_detail::CoupledStep::GasResponse no_film;
+        no_film.update_forming(initial_pressure, .125, 1., specific_volume, 1e-15, without_film, *p.catalog);
+        EXPECT_EQ(no_film.slope, 0.);
+
+        auto without_predecessor = receipt;
+        without_predecessor.predecessor.population.number = 0.;
+        vented_detail::CoupledStep::GasResponse no_predecessor;
+        no_predecessor.update_forming(
+            initial_pressure, .125, 1., specific_volume, 1e-15, without_predecessor, *p.catalog);
+        EXPECT_EQ(no_predecessor.slope, 0.);
+
         double merged = 0., uptake = 0., forward = 0., kg = 0.;
         for (const auto& stage : receipt.replay)
         {

@@ -65,6 +65,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
     target_sources(${TEST_NAME} PRIVATE
       ${eqmom_test_recovery_sources}
       ../../MoM/EqmomThermalReplay.cc
+      ../details/LowMachGasResponse.cc
       ../details/LowMachEqmomNativeThermal.cc)
   endif()
   if(TEST_NAME STREQUAL "testLowMachQbmmKineticTransport")

@@ -2537,7 +2537,7 @@ struct NucleatingColumn
     static constexpr double maximum_birth_rate = 30000., nucleus_mass = 1e-9;
     static constexpr int corrector_budget = 20;
     static constexpr ThermodynamicBounds thermo_domain{285., 315., 50000., 200000.};
-    const std::shared_ptr<Flow::Mesh> mesh = vessel({0., .02, .04, .06, depth}, {0., area}, false);
+    const std::shared_ptr<Flow::Mesh> mesh;
     const std::shared_ptr<const SpeciesCatalog> catalog = std::make_shared<const SpeciesCatalog>(
         std::vector<SpeciesDefinition>{{1, "L", molar_mass, {{"L", 1.}}, {SpeciesPhase::Liquid}},
             {vapor_id, vapor_name, molar_mass, {{"V", 1.}},
@@ -2563,7 +2563,8 @@ struct NucleatingColumn
     static constexpr double close_pressure = pressure - 171., close_width = 5.;
     static constexpr double film_birth_pressure = pressure - 125., film_birth_width = 5.;
     explicit NucleatingColumn(HeightCoupling coupling, double rate = maximum_birth_rate, bool grow = false,
-        Activation law = Activation::Standard)
+        Activation law = Activation::Standard, bool split = false)
+        : mesh(vessel({0., .02, .04, .06, depth}, split ? ArrReal{0., area / 2., area} : ArrReal{0., area}, split))
     {
         const bool trace_film = law == Activation::TraceFilm;
         const auto fingerprint = catalog->fingerprint();
@@ -2639,12 +2640,12 @@ struct NucleatingColumn
         reacting.maximum_correctors = corrector_budget;
         reacting.vented_surface = std::make_shared<const MixtureVentedSurfaceOptions>(surface);
         reacting.source_identity = "delayed heat extraction in the lower cell";
-        reacting.source = [mesh = mesh](const CoupledReactionContext& context, double)
+        reacting.source = [mesh = mesh, split](const CoupledReactionContext& context, double)
         {
             ReactionSourceInput input;
             if (context.reaction.environment.time >= interval &&
                 mesh->cell_centroid(static_cast<LO>(context.owned_cell)).z < .02)
-                input.heat.integratedEnergy = cooling;
+                input.heat.integratedEnergy = split ? cooling / 2. : cooling;
             return input;
         };
         const auto enthalpy = std::make_shared<const PartialMolarEnthalpyLaw>(
@@ -2741,6 +2742,28 @@ struct NucleatingColumn
             total(*mesh, local.energy), total(*mesh, local.solvent_moles)};
     }
 };
+
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardNucleatingColumnIsInvariantUnderCapSubdivision)
+{
+    using Column = NucleatingColumn;
+    // Two identical half-area columns have the same vertical response as
+    // one full column. The cap mode now spans multiple pressure rows.
+    Column whole(HeightCoupling::CoupledPicard);
+    Column split(
+        HeightCoupling::CoupledPicard, Column::maximum_birth_rate / 2., false, Column::Activation::Standard, true);
+    whole.controller->advance(Column::interval);
+    split.controller->advance(Column::interval);
+    const auto first = whole.controller->preview(Column::interval);
+    const auto second = split.controller->preview(Column::interval);
+    check_coupled_height_work(first, Column::corrector_budget);
+    check_coupled_height_work(second, Column::corrector_budget);
+    const auto& a = first.diagnostics();
+    const auto& b = second.diagnostics();
+    ASSERT_GT(a.population_births[vapor], 0.);
+    near(b.vented_surface->geometry_elevation, a.vented_surface->geometry_elevation, Column::depth);
+    near(b.population_births[vapor], a.population_births[vapor], a.population_births[vapor]);
+    EXPECT_TRUE(vented_detail::satisfies_flow_gates(split.flow->options(), b.flow));
+}
 
 TEST_F(LowMachVentedSurfaceEscape, CoupledPicardScreenedStepRespectsDirectionAndBothBounds)
 {

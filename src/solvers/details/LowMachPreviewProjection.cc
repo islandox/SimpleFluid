@@ -135,8 +135,7 @@ LowMachPressureDriver::Result LowMachMixtureSolver::Implementation::LowMachPrevi
         pressure_input.vented_cap = Pressure::VentedCap{vented->cap_faces.first(mesh.num_owned_faces())};
     auto* timing = height_timing_detail::current;
     linear_timing_detail::Scope linear_work(timing ? &timing->pressure : nullptr);
-    auto projected = d->pressure_driver.project(*d->pressure, pressure_input, pressure_mode,
-        {d->trial_flux, d->mechanical_pressure, d->u}, d->options.linear, d->options.continuity_tolerance);
+    auto projected = d->project_pressure(pressure_input, pressure_mode, vented);
     trial.thermodynamic_pressure += projected.thermodynamic_pressure_increment;
     check(std::isfinite(trial.thermodynamic_pressure), "Uniform pressure gauge increment overflow.");
     result.pressure_linear = projected.linear;

@@ -218,6 +218,8 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     VariableDensityMomentumDriver<Pack, Mesh> momentum_driver;
     std::optional<LowMachPressureEquation> pressure;
     LowMachPressureDriver pressure_driver;
+    LowMachPressureDriver::Result project_pressure(const LowMachPressureEquation::Input& input,
+        const LowMachPressureEquation::Mode& mode, const vented_detail::Boundary* vented);
     std::unique_ptr<turbulence_detail::State> turbulence;
     static Options validate_mesh_options(const Mesh& mesh, Options options);
     bool validate_composite_frame() const;

@@ -151,7 +151,8 @@ public:
 
     // Provisional Picard residuals depend on the current flow guess. Use the last
     // two feasible projections for a local slope, never for a permanent bracket.
-    double coupled_next(HeightPoint point, std::optional<double> screening = {}, bool stable_response = false)
+    double coupled_next(
+        HeightPoint point, std::optional<double> screening = {}, bool stable_response = false, double cap_fraction = 0.)
     {
         const double displacement = point.residual / d_area;
         double proposal = point.elevation + displacement;
@@ -160,8 +161,8 @@ public:
             // The uniform compressible column has volume response -A k coth(k).
             // Retain a representable area move if screening rounds it away.
             const double k = *screening;
-            double increment = displacement * (std::tanh(k) / k);
-            if (stable_response && d_previous)
+            double increment = displacement * (cap_fraction > 0. ? cap_fraction : std::tanh(k) / k);
+            if (cap_fraction == 0. && stable_response && d_previous)
                 increment = vented_detail::extend_screened_step(increment, displacement, point.residual,
                     d_previous->residual, point.elevation - d_previous->elevation);
             const double next = point.elevation + increment;
@@ -510,6 +511,7 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
         {
             // The planar transaction has already restored the accepted frame.
             step.response.clear();
+            step.cap = {};
             step.screening.reset();
             const double next = search.retry(elevation, failure.volume_residual, index);
             if (next == elevation || index + 1 == controls.maximum_height_iterations)
@@ -538,7 +540,8 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
                         timings.push_back(timing);
                     }
                 });
-            const double next = search.coupled_next({elevation, step.residual}, step.screening, step.stable_response);
+            const double next = search.coupled_next(
+                {elevation, step.residual}, step.screening, step.stable_response, step.cap.fraction);
             if (next == elevation)
                 throw std::runtime_error("Coupled vented height correction stalled at its geometric bounds.");
             elevation = next;

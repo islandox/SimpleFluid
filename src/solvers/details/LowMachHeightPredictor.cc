@@ -181,7 +181,11 @@ bool HeightHistory::prepare(const Mesh& mesh, const Flow::Options& options, cons
             for (size_t c = 0; c < guess.size(); ++c)
             {
                 const auto x = fraction(static_cast<LO>(c));
-                guess[c].mechanical_pressure += scale * (mean_profile - profile(x)) - datum;
+                const auto* step = boundary.coupled;
+                const double change = step && step->cap.fraction > 0.
+                                          ? speed * global[1] * step->cap.pressure_per_rate[c]
+                                          : scale * (mean_profile - profile(x));
+                guess[c].mechanical_pressure += change - datum;
                 valid &= seed.admissible(options, c, guess[c].velocity, guess[c].mechanical_pressure);
             }
         });
