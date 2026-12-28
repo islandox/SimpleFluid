@@ -38,7 +38,8 @@ public:
     CapillaryGasSamples(const MixtureThermodynamics& gas, std::span<const double> fractions, double temperature);
 
     [[nodiscard]] QbmmCapillaryNodeState solve(const SurfaceTensionLaw& surface_tension, double mass, double count,
-        double carrier_pressure, const QbmmCapillaryBranchOptions& branch, QbmmCapillaryEnergyBasis basis);
+        double carrier_pressure, const QbmmCapillaryBranchOptions& branch, QbmmCapillaryEnergyBasis basis,
+        int* rounding);
 
 private:
     const MixtureThermodynamics& d_gas;

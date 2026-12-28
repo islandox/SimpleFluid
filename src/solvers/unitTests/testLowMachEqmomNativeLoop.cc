@@ -964,7 +964,7 @@ TEST_F(LowMachEqmomNativeLoop, GrossResolutionUsesOriginalMassForAnUnboundedFilm
         for (const auto& step : source.replay)
             for (const auto& allocation : step->allocations)
                 if (allocation.kind == EqmomAllocationKind::LowerOutlet)
-                    EXPECT_EQ(allocation.donor_mass_kg, 0.);
+                    EXPECT_EQ(allocation.donor_mass_kg, p.family->segments().front().lower_mass_kg);
 
         // The previous evaluation may have removed larger bubbles on the
         // unbounded support. The larger bound sets the count scale.
@@ -1360,7 +1360,75 @@ void check_seeded_collision_replay(const EqmomThermalReplayConfig& config, const
     relative(replay.final.total_volume_m3, original.final.total_volume_m3, 0., 1e-13);
 }
 
-void check_capillary_replay(const Problem& p, const Coupler::Trial& trial, bool check_seed = false)
+void check_reexpanded_outlet_replay(const EqmomThermalReplayConfig& config, EqmomCellThermalInput input,
+    double pressure, const EqmomThermalReplayEvaluation& compact)
+{
+    std::vector<std::shared_ptr<const EqmomSubstepReplayRecord>> expanded;
+    bool compact_outlet = false;
+    const double lower = config.schema.segments().front().lower_mass_kg;
+    for (const auto& step : input.substeps)
+    {
+        const auto* tape = eqmom_join_detail::native_replay(step);
+        if (!tape)
+        {
+            expanded.push_back(step);
+            continue;
+        }
+        auto raw = std::make_shared<EqmomSubstepReplayRecord>(*step);
+        raw->allocations.clear();
+        tape->visit(config.schema, *step, [&](const auto& a) { raw->allocations.push_back(a); }, false);
+        const auto tail = std::span(step->allocations).last(tape->tail);
+        raw->allocations.insert(raw->allocations.end(), tail.begin(), tail.end());
+        for (std::size_t i = 1; i < raw->allocations.size(); ++i)
+        {
+            const auto& terminal = raw->allocations[i];
+            if (terminal.kind != EqmomAllocationKind::LowerOutlet)
+                continue;
+            compact_outlet = true;
+            const auto& film = raw->allocations[i - 1];
+            EXPECT_EQ(film.kind, EqmomAllocationKind::Film);
+            EXPECT_EQ(film.product_mass_kg, lower);
+            EXPECT_EQ(terminal.donor_mass_kg, lower);
+            EXPECT_EQ(terminal.count, film.count);
+        }
+        expanded.push_back(std::move(raw));
+    }
+    ASSERT_TRUE(compact_outlet);
+    input.substeps = expanded;
+    const auto raw = evaluate_eqmom_thermal_replay(config, input, pressure);
+    EXPECT_EQ(raw.final.temperature_K, compact.final.temperature_K);
+    EXPECT_EQ(raw.final.total_volume_m3, compact.final.total_volume_m3);
+    EXPECT_EQ(raw.final.total_internal_energy_J, compact.final.total_internal_energy_J);
+    EXPECT_EQ(raw.final.compressibility_m3_per_Pa, compact.final.compressibility_m3_per_Pa);
+    EXPECT_EQ(raw.final.phases[0].moles, compact.final.phases[0].moles);
+    EXPECT_EQ(raw.external_energy_J, compact.external_energy_J);
+    EXPECT_EQ(raw.external_energy_pressure_tangent, compact.external_energy_pressure_tangent);
+    ASSERT_FALSE(compact.disappearances.empty());
+    ASSERT_EQ(raw.disappearances.size(), compact.disappearances.size());
+    for (std::size_t i = 0; i < raw.disappearances.size(); ++i)
+    {
+        const auto& a = raw.disappearances[i];
+        const auto& b = compact.disappearances[i];
+        EXPECT_EQ(a.mass_kg, lower);
+        EXPECT_EQ(a.mass_kg, b.mass_kg);
+        EXPECT_EQ(a.count, b.count);
+        EXPECT_EQ(a.recipient_energy_J, b.recipient_energy_J);
+        EXPECT_EQ(a.recipient_energy_pressure_tangent, b.recipient_energy_pressure_tangent);
+    }
+    ASSERT_EQ(raw.materials.size(), compact.materials.size());
+    for (std::size_t i = 0; i < raw.materials.size(); ++i)
+    {
+        const auto& a = raw.materials[i];
+        const auto& b = compact.materials[i];
+        EXPECT_EQ(a.kind, b.kind);
+        EXPECT_EQ(a.family_mole_change, b.family_mole_change);
+        EXPECT_EQ(a.family_energy_J, b.family_energy_J);
+        EXPECT_EQ(a.family_energy_pressure_tangent, b.family_energy_pressure_tangent);
+    }
+}
+
+void check_capillary_replay(
+    const Problem& p, const Coupler::Trial& trial, bool check_seed = false, bool check_outlet_expansion = false)
 {
     const auto& batch = *trial.eqmom_source_receipt();
     const std::array counterpart{
@@ -1390,6 +1458,8 @@ void check_capillary_replay(const Problem& p, const Coupler::Trial& trial, bool 
         const auto expected = evaluate_eqmom_thermal_replay(config, input, pressure);
         if (check_seed)
             check_seeded_collision_replay(config, input, pressure, expected);
+        if (check_outlet_expansion)
+            check_reexpanded_outlet_replay(config, input, pressure, expected);
         EXPECT_EQ(expected.anchors.size(), record.replay.size());
         for (std::size_t j = 0; j < std::min(expected.anchors.size(), record.replay.size()); ++j)
         {
@@ -1636,6 +1706,59 @@ TEST_F(LowMachEqmomNativeLoop, CompactCollisionStillChecksMergedGasAndRollsBack)
     EXPECT_GT(sum(*p.mesh, int(seen_product)), 0);
     check_state_equal(p.flow->state(), saved);
     EXPECT_EQ(p.flow->state().revision, saved.revision);
+}
+
+TEST_F(LowMachEqmomNativeLoop, CompactDissolvedOutletMatchesExpandedReplayAndSurvivesRollback)
+{
+    using enum EqmomCoordinateKind;
+    using enum EqmomKernelKind;
+    constexpr double lower = .125, count = .25;
+    const auto sections = make_eqmom_overlapping_segments({lower, 4., Beta, 1, 6, 0, CubeRootPhysicalMass},
+        {4., infinity, ShiftedGamma, 2, 5, 1, CubeRootPhysicalMass}, .6);
+    Problem p(
+        grid({0., 1., 2.}), [](Vector) { return Seed{{{count, 1.}}, {}, {}, .5, .25}; }, Scheme::NativeImplicit, false,
+        true, sections, native_beta1_test::versions);
+    p.initialize();
+    bool reject = false, saw_failure = false;
+    auto controls = p.reacting(
+        [&](const MixtureEqmomContext& ctx)
+        {
+            if (reject && p.mesh->cell_centroid(static_cast<LO>(ctx.owned_cell)).z < 1.)
+            {
+                saw_failure = true;
+                throw std::domain_error("Injected dissolved film provider failure");
+            }
+            auto batch = dissolving_film(ctx);
+            batch.collision_measure = EqmomCollisionMeasure::Secondary;
+            batch.coalescence.constant = .125;
+            return batch;
+        });
+    Coupler coupling(p.flow, controls);
+    const auto saved = p.flow->state();
+    const auto checkpoint = coupling.checkpoint();
+    const auto retained = coupling.preview(dt);
+    ASSERT_TRUE(retained.eqmom_source_receipt());
+    check_capillary_replay(p, retained, false, true);
+    check_source_balance(p, retained, totals(p, saved), count);
+    for (const auto& cell : retained.state().cells)
+    {
+        EXPECT_EQ(*cell.phase_numbers[bubble_phase], 0.);
+        EXPECT_EQ(cell.phases[bubble_phase].moles[1], 0.);
+        relative(cell.phases[liquid_phase].moles[1], .25 + count);
+    }
+    reject = true;
+    EXPECT_THROW((void) coupling.preview(dt), std::exception);
+    EXPECT_EQ(sum(*p.mesh, static_cast<int>(saw_failure)), 1);
+    check_state_equal(p.flow->state(), saved);
+    EXPECT_EQ(p.flow->state().revision, saved.revision);
+    coupling.commit(retained);
+    const auto accepted = p.flow->state();
+    coupling.restore(checkpoint);
+    check_state_equal(p.flow->state(), saved);
+    reject = false;
+    const auto retry = coupling.preview(dt);
+    coupling.commit(retry);
+    check_state_equal(p.flow->state(), accepted);
 }
 
 TEST_F(LowMachEqmomNativeLoop, FilmCoalescenceAndBreakupReplayInAcceptedOrder)

@@ -70,15 +70,22 @@ double pair_bound(const SourceWork& work, std::size_t r, std::size_t s)
     return work.coalescence_pair_bounds.empty() ? work.coalescence_bound : work.coalescence_pair_bounds[r][s];
 }
 
-double kernel_value(const SourceWork& work, std::size_t r, std::size_t s, double x, double y)
+double kernel_value(const SourceWork& work, std::size_t r, std::size_t s, double x, double y, bool secondary = false)
 {
     const auto& law = work.batch.coalescence;
     if (!law.kernel)
-        return std::fma(law.additive, x + y, law.constant);
+    {
+        const double value =
+            secondary && law.additive == 0. ? law.constant : std::fma(law.additive, x + y, law.constant);
+        if (secondary)
+            require(nonnegative(value), InvalidInput, "Invalid EQMOM secondary coalescence rate.");
+        return value;
+    }
     const double bound = pair_bound(work, r, s);
     const double forward = bounded_value(law.kernel(x, y), bound);
     const double backward = bounded_value(law.kernel(y, x), bound);
-    require(agrees(forward, backward, roundoff), InvalidInput, "EQMOM coalescence kernel must be symmetric.");
+    require(secondary ? forward == backward : agrees(forward, backward, roundoff), InvalidInput,
+        "EQMOM coalescence kernel must be symmetric.");
     return forward;
 }
 
@@ -87,8 +94,8 @@ double secondary_rate(const SourceWork& work, std::size_t i, std::size_t j)
     const auto& a = work.pre.rule.points[i];
     const auto& b = work.pre.rule.points[j];
     const auto evaluate = [&]
-    { return kernel_value(work, a.segment_index, b.segment_index, a.physical_mass_kg, b.physical_mass_kg); };
-    if (work.rate_rounding != std::fegetround())
+    { return kernel_value(work, a.segment_index, b.segment_index, a.physical_mass_kg, b.physical_mass_kg, true); };
+    if (work.secondary_rates.empty() || work.rate_rounding != std::fegetround())
         return evaluate();
     const auto [first, second] = std::minmax(i, j);
     auto& rate = work.secondary_rates[second * (second + 1) / 2 + first];
@@ -107,7 +114,7 @@ bool reserve_envelope(const EqmomEventBatch& batch)
            batch.collision_measure == EqmomCollisionMeasure::Continuous;
 }
 
-double coalescence_fraction(const SourceWork& work, std::size_t r, double x, std::optional<std::size_t> secondary = {})
+double coalescence_fraction(const SourceWork& work, std::size_t r, double x)
 {
     const auto& law = work.batch.coalescence;
     if (law.segment_pair_bound)
@@ -115,12 +122,9 @@ double coalescence_fraction(const SourceWork& work, std::size_t r, double x, std
         if (reserve_envelope(work.batch))
             return work.coalescence_pair_fractions[r].value();
         Sum fraction;
-        for (std::size_t j = 0; j < work.pre.rule.points.size(); ++j)
+        for (const auto& p : work.pre.rule.points)
         {
-            const auto& p = work.pre.rule.points[j];
-            const double rate = secondary && !work.secondary_rates.empty()
-                                    ? secondary_rate(work, *secondary, j)
-                                    : kernel_value(work, r, p.segment_index, x, p.physical_mass_kg);
+            const double rate = kernel_value(work, r, p.segment_index, x, p.physical_mass_kg);
             fraction.append(
                 detail::binary64::product_terms({work.batch.duration_s, rate, p.weight}, work.batch.bulk_volume_m3));
         }
@@ -185,7 +189,9 @@ void certify_coalescence_pairs(SourceWork& work)
     auto& bounds = work.coalescence_pair_bounds;
     auto& fractions = work.coalescence_pair_fractions;
     bounds.resize(size);
-    fractions.resize(size);
+    const bool secondary = b.collision_measure == EqmomCollisionMeasure::Secondary;
+    if (!secondary)
+        fractions.resize(size);
     std::vector<std::size_t> occupied;
     for (std::size_t r = 0; r < size; ++r)
         if (work.pre.inversion.segments[r].active_components)
@@ -206,8 +212,7 @@ void certify_coalescence_pairs(SourceWork& work)
         for (const double part : term.components())
             fractions[donor] += std::scalbn(part, exponent);
     };
-    const bool secondary_bound =
-        b.collision_measure == EqmomCollisionMeasure::Secondary && b.coalescence.mass_pair_bound;
+    const bool secondary_bound = secondary && b.coalescence.mass_pair_bound;
     // Only a missing support certificate needs the maxima. Each Euler evaluation
     // owns a different frozen rule, including the corrector after a new tail appears.
     std::vector<double> max_mass;
@@ -263,9 +268,12 @@ void certify_coalescence_pairs(SourceWork& work)
             const double pair = support ? *support : node_certificate(r, s);
             const double bound = std::min(pair, prefix);
             bounds[r][s] = bounds[s][r] = bound;
-            add_fraction(r, s, bound);
-            if (r != s)
-                add_fraction(s, r, bound);
+            if (!secondary)
+            {
+                add_fraction(r, s, bound);
+                if (r != s)
+                    add_fraction(s, r, bound);
+            }
         }
     }
 }
@@ -291,6 +299,8 @@ void certify_support(SourceWork& work)
                 break;
             }
     }
+    if (b.collision_measure == EqmomCollisionMeasure::Secondary)
+        return;
     for (std::size_t r = 0; r < work.schema.segments().size(); ++r)
     {
         const auto& inversion = work.pre.inversion.segments[r];
@@ -326,14 +336,14 @@ void certify_support(SourceWork& work)
 
 namespace
 {
-Fractions fractions(const SourceWork& work, std::size_t r, double x, std::optional<std::size_t> secondary = {})
+Fractions fractions(const SourceWork& work, std::size_t r, double x)
 {
     const auto& b = work.batch;
     const auto tag = work.schema.segments()[r].law_regime_tag;
     const Sum* envelope =
         b.coalescence.segment_pair_bound && reserve_envelope(b) ? &work.coalescence_pair_fractions[r] : nullptr;
     Fractions f;
-    f.coalescence = envelope ? envelope->value() : coalescence_fraction(work, r, x, secondary);
+    f.coalescence = envelope ? envelope->value() : coalescence_fraction(work, r, x);
     if (b.breakup)
         f.breakup = b.duration_s * bounded_value(b.breakup->frequency(x, tag), b.breakup->support_bounds[r]);
     if (b.disappearance)
@@ -349,6 +359,79 @@ Fractions fractions(const SourceWork& work, std::size_t r, double x, std::option
         f.stationary = 0;
     }
     return f;
+}
+
+Fractions secondary_fractions(const SourceWork& work, std::size_t i)
+{
+    const auto& batch = work.batch;
+    const auto& points = work.pre.rule.points;
+    const auto& donor = points[i];
+    Sum requested;
+    int scale = 0;
+    const auto reserve = [&](std::initializer_list<double> factors, double divisor, bool check_subnormal)
+    {
+        int exponent;
+        const auto term = detail::binary64::normalized_ratio(factors, {divisor}, exponent);
+        // Verify the representability of tiny reservations before scaling.
+        if (check_subnormal && exponent < std::numeric_limits<double>::min_exponent + 4)
+        {
+            const double fraction = detail::binary64::checked_scale(term.value(), exponent);
+            if (!std::isnormal(fraction))
+            {
+                requested += std::scalbn(fraction, -scale);
+                return;
+            }
+        }
+        // An excessive fraction can exceed the binary64 range even when its
+        // requested count is finite. Keep the sum scaled for the shortfall.
+        constexpr int headroom = std::numeric_limits<double>::max_exponent / 2;
+        const int next_scale = std::max(scale, exponent - headroom);
+        if (next_scale != scale)
+        {
+            const auto [high, low] = requested.components();
+            requested =
+                Sum::from_components(std::scalbn(high, scale - next_scale), std::scalbn(low, scale - next_scale));
+            scale = next_scale;
+        }
+        for (const double part : term.components())
+            requested += std::scalbn(part, exponent - scale);
+    };
+
+    if (has_coalescence(batch.coalescence))
+        for (std::size_t j = 0; j < points.size(); ++j)
+            reserve({batch.duration_s, secondary_rate(work, i, j), points[j].weight}, batch.bulk_volume_m3, true);
+    Fractions result;
+    result.coalescence = requested.value();
+    if (batch.breakup)
+    {
+        const auto r = donor.segment_index;
+        const auto tag = work.schema.segments()[r].law_regime_tag;
+        const double frequency =
+            bounded_value(batch.breakup->frequency(donor.physical_mass_kg, tag), batch.breakup->support_bounds[r]);
+        reserve({batch.duration_s, frequency}, 1., false);
+        result.breakup = batch.duration_s * frequency;
+    }
+    const double available = std::scalbn(1., -scale);
+    Sum remaining;
+    remaining += available;
+    for (const double part : requested.components())
+        remaining += -part;
+    if (!(requested.value() < available && remaining.value() > 0.))
+    {
+        int weight_exponent;
+        const double weight = std::frexp(donor.weight, &weight_exponent);
+        throw Failure{CountDonorOverdraw, "Joint EQMOM withdrawals must be below the frozen donor count.",
+            EqmomDonorShortfall{donor.segment_index, i, {}, {},
+                std::scalbn(weight * requested.value(), scale + weight_exponent), donor.weight}};
+    }
+    // The admitted fractions have unit scale. Keep the published complement
+    // consistent with the rounded event marginals when they leave a remainder.
+    Sum stationary;
+    stationary += 1.;
+    stationary += -result.coalescence;
+    stationary += -result.breakup;
+    result.stationary = stationary.value() > 0. ? stationary.value() : remaining.value();
+    return result;
 }
 
 constexpr std::array gauss_points{0.1834346424956498, 0.5255324099163290, 0.7966664774136267, 0.9602898564975363};
@@ -927,11 +1010,15 @@ void integrate_donors(SourceWork& work)
             if (work.rate_rounding >= 0)
                 work.secondary_rates.assign(size * (size + 1) / 2, -1.);
         }
+        std::vector<Fractions> reservations;
+        reservations.reserve(size);
+        for (std::size_t i = 0; i < size; ++i)
+            reservations.push_back(secondary_fractions(work, i));
         for (std::size_t i = 0; i < size; ++i)
         {
             const auto& p = work.pre.rule.points[i];
             const std::size_t r = p.segment_index;
-            const auto f = fractions(work, r, p.physical_mass_kg, i);
+            const auto& f = reservations[i];
             if (work.stationary_fractions)
                 work.stationary_fractions->push_back(f.stationary);
             ++work.record.donor_evaluations;
@@ -1047,9 +1134,7 @@ void integrate_pairs(SourceWork& work)
             for (std::size_t j = i; j < points.size(); ++j)
             {
                 const auto& b = points[j];
-                const auto rate = work.secondary_rates.empty() ? kernel_value(work, a.segment_index, b.segment_index,
-                                                                     a.physical_mass_kg, b.physical_mass_kg)
-                                                               : secondary_rate(work, i, j);
+                const double rate = secondary_rate(work, i, j);
                 if (rate == 0.)
                     continue;
                 const double count = detail::binary64::product(

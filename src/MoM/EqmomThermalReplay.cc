@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cfenv>
 #include <cmath>
@@ -21,9 +22,12 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <tuple>
+#include <typeinfo>
 #include <unistd.h>
 
 namespace SimpleFluid::Reacting
@@ -90,6 +94,7 @@ private:
 namespace
 {
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
+using qbmm_capillary_detail::observe_rounding;
 using Sum = detail::CompensatedSum<double>;
 constexpr double roundoff = 4096 * std::numeric_limits<double>::epsilon();
 // The E2 signed moment check admits integration error on the individual segment scale.
@@ -216,7 +221,10 @@ struct NativeReplay
             };
             transfer(Film, x, y);
             const auto route = routing->route(r, x, y, n);
-            if (route.outlet == eqmom_source_detail::OverlapOutlet::Lower)
+            // A stationary minimum is retained without a resize. An encoded
+            // zero-length film leg at the minimum precedes its paired exit.
+            if (route.outlet == eqmom_source_detail::OverlapOutlet::Lower ||
+                (x == y && y == schema.segments().front().lower_mass_kg))
                 transfer(LowerOutlet, y, 0.);
             else
                 route.for_each([&](std::size_t target, double count)
@@ -423,13 +431,15 @@ double molar_mass(const SpeciesCatalog& catalog, std::span<const double> fractio
 }
 
 PartialMolarEnthalpyPoint intrinsic_enthalpy(const PartialMolarEnthalpyLaw& law, const MixtureThermodynamicPoint& eos,
-    std::span<const double> fractions, double mixture_molar_mass, double temperature, double pressure, double tolerance)
+    std::span<const double> fractions, double mixture_molar_mass, double temperature, double pressure, double tolerance,
+    int* rounding)
 {
     const auto& bounds = law.bounds;
     if (temperature < bounds.minimum_temperature || temperature > bounds.maximum_temperature ||
         pressure < bounds.minimum_pressure || pressure > bounds.maximum_pressure)
         throw EqmomCaloricRangeError("EQMOM allocation lies outside its partial-molar enthalpy domain.");
     auto point = law.evaluate(temperature, pressure, fractions);
+    observe_rounding(rounding);
     require(point.value.size() == fractions.size() && point.temperature.size() == fractions.size() &&
                 point.pressure.size() == fractions.size(),
         "EQMOM partial-molar enthalpy arrays must have catalog size.");
@@ -510,10 +520,12 @@ struct DonorEnthalpy
 
 DonorEnthalpy ordinary_enthalpy(const EqmomThermalReplayConfig& config, const MixtureThermodynamics& eos,
     const PartialMolarEnthalpyLaw& law, std::span<const double> fractions, double molar_mass, double temperature,
-    double pressure, double temperature_tangent)
+    double pressure, double temperature_tangent, int* rounding)
 {
-    auto point = intrinsic_enthalpy(law, eos.evaluate(temperature, pressure, fractions), fractions, molar_mass,
-        temperature, pressure, config.euler_relative_tolerance);
+    const auto state = eos.evaluate(temperature, pressure, fractions);
+    observe_rounding(rounding);
+    auto point = intrinsic_enthalpy(
+        law, state, fractions, molar_mass, temperature, pressure, config.euler_relative_tolerance, rounding);
     for (std::size_t i = 0; i < point.pressure.size(); ++i)
         point.pressure[i] = std::fma(point.temperature[i], temperature_tangent, point.pressure[i]);
     return {std::move(point.value), std::move(point.pressure)};
@@ -526,34 +538,234 @@ enum class GasPointUse
     Diagnostics
 };
 
+std::string_view stage_name(EqmomReplayStage stage)
+{
+    using enum EqmomReplayStage;
+    switch (stage)
+    {
+        case Unsplit:
+            return "Unsplit";
+        case FirstCollision:
+            return "FirstCollision";
+        case FilmAndBirths:
+            return "FilmAndBirths";
+        case LastCollision:
+            return "LastCollision";
+    }
+    return "unknown";
+}
+
+std::string_view allocation_name(EqmomAllocationKind kind)
+{
+    using enum EqmomAllocationKind;
+    switch (kind)
+    {
+        case Birth:
+            return "Birth";
+        case Growth:
+            return "Growth";
+        case Film:
+            return "Film";
+        case Coalescence:
+            return "Coalescence";
+        case Breakup:
+            return "Breakup";
+        case Disappearance:
+            return "Disappearance";
+        case LowerOutlet:
+            return "LowerOutlet";
+        case UpperOutlet:
+            return "UpperOutlet";
+        case FilmDestination:
+            return "FilmDestination";
+        case ProductDestination:
+            return "ProductDestination";
+    }
+    return "unknown";
+}
+
+struct GasPointContext
+{
+    std::size_t ordinal;
+    std::string_view role;
+    const EqmomFrozenAllocationReceipt* allocation = nullptr;
+};
+
 struct Anchor
 {
     const EqmomThermalReplayConfig& config;
     const EqmomCapillaryEquilibriumState& cell;
     std::span<const double> gas_fractions;
     double pressure;
+    const EqmomSubstepReplayRecord& record;
+    std::size_t record_index;
+    mutable int rounding = std::fegetround();
+
+    Anchor(const EqmomThermalReplayConfig& config, const EqmomCapillaryEquilibriumState& cell,
+        std::span<const double> fractions, double pressure, const EqmomSubstepReplayRecord& record,
+        std::size_t record_index)
+        : config(config), cell(cell), gas_fractions(fractions), pressure(pressure), record(record),
+          record_index(record_index)
+    {
+    }
+
+    EqmomGasReplayPoint gas_point(double mass, double count, GasPointUse use, GasPointContext context) const
+    {
+        return with_point_context(mass, count, context,
+            [&]
+            {
+                EqmomGasReplayPoint result;
+                if (const auto* point = cached_gas_point(mass, count))
+                {
+                    // Only count varies between allocations at the same mass.
+                    result.node = point->node;
+                    result.node.count = count;
+                    result.internal_pressure_tangent = point->internal_pressure_tangent;
+                    result.molar_enthalpy = point->molar_enthalpy;
+                    result.enthalpy_pressure_tangent = point->enthalpy_pressure_tangent;
+                    if (use == GasPointUse::Diagnostics)
+                    {
+                        result.enthalpy_temperature = point->enthalpy_temperature;
+                        result.enthalpy_pressure = point->enthalpy_pressure;
+                    }
+                }
+                else
+                    solve_gas_point(mass, count, use, result);
+                return result;
+            });
+    }
+
+    void admit_gas_point(double mass, double count, GasPointContext context) const
+    {
+        with_point_context(mass, count, context,
+            [&]
+            {
+                if (!cached_gas_point(mass, count))
+                {
+                    EqmomGasReplayPoint fresh;
+                    solve_gas_point(mass, count, GasPointUse::Admission, fresh);
+                }
+            });
+    }
+
+private:
+    template<class Evaluate>
+    auto with_point_context(double mass, double count, GasPointContext context, Evaluate evaluate) const
+        -> decltype(evaluate())
+    {
+        const auto message = [&](const std::exception& error)
+        {
+            std::ostringstream out;
+            out.precision(std::numeric_limits<double>::max_digits10);
+            out << "EQMOM capillary admission failed at stage " << stage_name(record.stage) << ", step "
+                << record.step_id << ", substep " << record.substep_id << " (record " << record_index << "), ordinal "
+                << context.ordinal << ", "
+                << (context.allocation ? allocation_name(context.allocation->kind) : "interface") << ' ' << context.role
+                << " mass_kg=" << mass;
+            if (const auto* a = context.allocation)
+                out << ", donor_kg=[" << a->donor_mass_kg << ", " << a->second_donor_mass_kg << "], product_kg=["
+                    << a->product_mass_kg << ", " << a->second_product_mass_kg << ']';
+            out << ", count=" << count << ", T_K=" << cell.temperature_K << ", p_l_Pa=" << pressure << ". "
+                << error.what();
+            return out.str();
+        };
+        try
+        {
+            return evaluate();
+        }
+        catch (const EqmomCaloricRangeError& error)
+        {
+            throw EqmomCaloricRangeError(message(error));
+        }
+        catch (const std::domain_error& error)
+        {
+            if (typeid(error) != typeid(std::domain_error))
+                throw;
+            throw std::domain_error(message(error));
+        }
+        catch (const std::invalid_argument& error)
+        {
+            if (typeid(error) != typeid(std::invalid_argument))
+                throw;
+            throw std::invalid_argument(message(error));
+        }
+        catch (const std::runtime_error& error)
+        {
+            if (typeid(error) != typeid(std::runtime_error))
+                throw;
+            throw std::runtime_error(message(error));
+        }
+    }
+
+    struct Entry
+    {
+        std::uint64_t mass_bits = 0;
+        std::optional<EqmomGasReplayPoint> point;
+    };
+    struct Bucket
+    {
+        std::array<Entry, 2> entries;
+        std::size_t next = 0;
+    };
+
+    // Two ways keep a repeated collision donor resident across a product miss.
+    // Occupied slots retain capacity for the total pressure tangent.
+    mutable std::array<Bucket, 16> cache;
     mutable qbmm_capillary_detail::CapillaryGasSamples gas_samples{config.gas, gas_fractions, cell.temperature_K};
 
-    EqmomGasReplayPoint gas_point(double mass, double count, GasPointUse use) const
+    const EqmomGasReplayPoint* cached_gas_point(double mass, double count) const
     {
-        EqmomGasReplayPoint result;
+        require(positive(mass) && positive(count), "QBMM capillary atom needs positive finite mass and count.");
+        observe_rounding(&rounding);
+        if (rounding < 0)
+            return nullptr;
+
+        const auto bits = std::bit_cast<std::uint64_t>(mass);
+        auto hash = bits ^ (bits >> 33);
+        hash *= 0xff51afd7ed558ccdULL;
+        hash ^= hash >> 33;
+        auto& bucket = cache[hash % cache.size()];
+        auto slot = bucket.next;
+        for (std::size_t i = 0; i < bucket.entries.size(); ++i)
+            if (bucket.entries[i].mass_bits == bits)
+            {
+                slot = i;
+                break;
+            }
+        bucket.next = 1 - slot;
+        auto& entry = bucket.entries[slot];
+        if (entry.mass_bits != bits)
+        {
+            entry.mass_bits = 0;
+            if (!entry.point)
+                entry.point.emplace();
+            solve_gas_point(mass, count, GasPointUse::Diagnostics, *entry.point);
+            if (rounding >= 0)
+                entry.mass_bits = bits;
+        }
+        return &*entry.point;
+    }
+
+    void solve_gas_point(double mass, double count, GasPointUse use, EqmomGasReplayPoint& result) const
+    {
         const auto temperature = cell.temperature_K;
         const auto temperature_prime = cell.dtemperature_dp_l;
-        result.node = gas_samples.solve(config.surface_tension, mass, count, pressure, config.branch, config.basis);
+        result.node =
+            gas_samples.solve(config.surface_tension, mass, count, pressure, config.branch, config.basis, &rounding);
         auto partials = intrinsic_enthalpy(config.gas_enthalpy, result.node.point, gas_fractions,
             config.schema.mixture_molar_mass_kg_per_mol(), temperature, result.node.absolute_pressure_pa,
-            config.euler_relative_tolerance);
+            config.euler_relative_tolerance, &rounding);
         result.internal_pressure_tangent = std::fma(result.node.dp_a_dT, temperature_prime, result.node.dp_a_dp_l);
         require(std::isfinite(result.internal_pressure_tangent), "EQMOM internal pressure tangent is unrepresentable.");
         if (use == GasPointUse::Diagnostics)
-            result.enthalpy_pressure_tangent.reserve(partials.value.size());
+            result.enthalpy_pressure_tangent.resize(partials.value.size());
         for (std::size_t i = 0; i < partials.value.size(); ++i)
         {
             const double tangent = std::fma(
                 partials.temperature[i], temperature_prime, partials.pressure[i] * result.internal_pressure_tangent);
             require(std::isfinite(tangent), "EQMOM intrinsic enthalpy tangent is unrepresentable.");
             if (use == GasPointUse::Diagnostics)
-                result.enthalpy_pressure_tangent.push_back(tangent);
+                result.enthalpy_pressure_tangent[i] = tangent;
             else if (use == GasPointUse::CarriedEnergy)
                 partials.pressure[i] = tangent;
         }
@@ -568,30 +780,8 @@ struct Anchor
             result.molar_enthalpy = std::move(partials.value);
             result.enthalpy_pressure_tangent = std::move(partials.pressure);
         }
-        return result;
+        observe_rounding(&rounding);
     }
-};
-
-// Each compact collision stage has one immutable thermodynamic anchor. Count is
-// checked for every event but does not enter the per-bubble gas or enthalpy solves.
-class CollisionDonorChecks
-{
-public:
-    void admit(const Anchor& anchor, double mass, double count)
-    {
-        auto& checked = d_masses[std::hash<double>{}(mass) % d_masses.size()];
-        const bool reusable = d_rounding >= 0 && d_rounding == std::fegetround();
-        if (reusable && checked == mass)
-            return;
-        (void) anchor.gas_point(mass, count, GasPointUse::Admission);
-        if (reusable && d_rounding == std::fegetround())
-            checked = mass;
-    }
-
-private:
-    // Valid donors have positive finite mass. Slot collisions only cause another solve.
-    std::array<double, 256> d_masses{};
-    const int d_rounding = std::fegetround();
 };
 
 struct StageMaterial
@@ -661,8 +851,10 @@ std::size_t book_grouped_film(const EqmomThermalReplayConfig& config, const Eqmo
         require(positive(allocation.count) && positive(donor) && nonnegative(product),
             "Invalid EQMOM grouped film allocation.");
         validate_film_packet(schema, allocation, species, product - donor);
-        material.add(allocation.count, donor, product, lower, schema.has_overlap());
-        if (film_lower_exit(schema, donor, product))
+        // Hard cuts own the minimum and a stationary donor can lie on it.
+        // Only an explicit paired terminal distinguishes those exits.
+        const bool paired = product == lower && i + 1 < allocations.size() && allocations[i + 1].kind == LowerOutlet;
+        if (paired || film_lower_exit(schema, donor, product))
         {
             require(++i < allocations.size(), "EQMOM grouped film allocation lacks a lower outlet.");
             const auto& terminal = allocations[i];
@@ -674,12 +866,19 @@ std::size_t book_grouped_film(const EqmomThermalReplayConfig& config, const Eqmo
             else
                 require(!terminal.counterpart && terminal.family_mole_change.empty(),
                     "EQMOM zero-mass grouped lower outlet must carry only its count.");
+            material.add_lower_exit(allocation.count, donor);
+            if (paired && !film_lower_exit(schema, donor, product))
+                changes.outside_products[product] += allocation.count;
             terminal_count += terminal.count;
         }
-        else if (!schema.owning_segment(product))
+        else
         {
-            const double scaled = eqmom_source_detail::scaled_material(schema, allocation.count, donor);
-            original_debit += schema.species_moles(scaled)[species];
+            material.add(allocation.count, donor, product, lower, schema.has_overlap());
+            if (!schema.owning_segment(product))
+            {
+                const double scaled = eqmom_source_detail::scaled_material(schema, allocation.count, donor);
+                original_debit += schema.species_moles(scaled)[species];
+            }
         }
     }
     const auto groups = material.groups(schema, species);
@@ -816,39 +1015,34 @@ double validate_allocation(
 void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor,
     const EqmomFrozenAllocationReceipt& allocation, std::size_t substep, std::size_t ordinal, StageMaterial& changes,
     ExternalEnergy& external, EqmomThermalReplayEvaluation& result, const EqmomDissolvedFilmReceipt* dissolved_film,
-    std::optional<std::size_t> grouped_film_species, bool diagnostics, CollisionDonorChecks* collision_donors = nullptr)
+    std::optional<std::size_t> grouped_film_species, bool diagnostics)
 {
     const auto& config = anchor.config;
     const double mass_change = validate_allocation(schema, allocation, changes);
     EqmomMaterialReplayReceipt receipt{
         substep, ordinal, allocation.kind, diagnostics ? allocation.counterpart : std::nullopt};
     std::optional<EqmomGasReplayPoint> material_donor;
-    const auto point_use = diagnostics ? GasPointUse::Diagnostics : GasPointUse::Admission;
     for (const double mass : {allocation.donor_mass_kg, allocation.second_donor_mass_kg})
         if (mass > 0)
         {
-            if (collision_donors && !diagnostics && !allocation.counterpart)
-            {
-                collision_donors->admit(anchor, mass, allocation.count);
-                continue;
-            }
             // A hard-cut film can transfer a small negative mole packet even
             // when the rounded product and donor masses coincide.
-            const auto use = !diagnostics && allocation.counterpart && mass_change <= 0 && !material_donor
-                                 ? GasPointUse::CarriedEnergy
-                                 : point_use;
-            auto point = anchor.gas_point(mass, allocation.count, use);
+            const GasPointContext context{ordinal, "donor", &allocation};
             if (diagnostics)
-                receipt.donors.push_back(std::move(point));
-            else if (use == GasPointUse::CarriedEnergy)
-                material_donor.emplace(std::move(point));
+                receipt.donors.push_back(anchor.gas_point(mass, allocation.count, GasPointUse::Diagnostics, context));
+            else if (allocation.counterpart && mass_change <= 0 && !material_donor)
+                material_donor.emplace(anchor.gas_point(mass, allocation.count, GasPointUse::CarriedEnergy, context));
+            else
+                anchor.admit_gas_point(mass, allocation.count, context);
         }
     for (const double mass : {allocation.product_mass_kg, allocation.second_product_mass_kg})
         if (mass > 0)
         {
-            auto point = anchor.gas_point(mass, allocation.count, point_use);
+            const GasPointContext context{ordinal, "product", &allocation};
             if (diagnostics)
-                receipt.products.push_back(std::move(point));
+                receipt.products.push_back(anchor.gas_point(mass, allocation.count, GasPointUse::Diagnostics, context));
+            else
+                anchor.admit_gas_point(mass, allocation.count, context);
             if (!schema.owning_segment(mass) || (allocation.kind == EqmomAllocationKind::Film &&
                                                     film_lower_exit(schema, allocation.donor_mass_kg, mass)))
                 changes.outside_products[mass] += allocation.count;
@@ -944,8 +1138,9 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
             {
                 const auto& donor = anchor.cell.phases.at(bound_phase->phase_index);
                 const auto composition = ordinary_composition(schema.catalog(), donor.moles);
-                changes.enthalpy = ordinary_enthalpy(config, *donor.thermodynamics, *bound_phase->enthalpy,
-                    composition.fractions, composition.molar_mass, temperature, anchor.pressure, temperature_tangent);
+                changes.enthalpy =
+                    ordinary_enthalpy(config, *donor.thermodynamics, *bound_phase->enthalpy, composition.fractions,
+                        composition.molar_mass, temperature, anchor.pressure, temperature_tangent, &anchor.rounding);
                 changes.last_donor = bound_phase;
                 changes.donor_rounding = rounding >= 0 && rounding == std::fegetround() ? rounding : -1;
             }
@@ -964,7 +1159,7 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
             const auto h = ordinary_enthalpy(config, *donor.donor_eos, *donor.donor_enthalpy,
                 donor.donor_mole_fractions, molar_mass(schema.catalog(), donor.donor_mole_fractions),
                 donor.donor_temperature_K.value_or(temperature), anchor.pressure,
-                donor.donor_temperature_K ? 0 : temperature_tangent);
+                donor.donor_temperature_K ? 0 : temperature_tangent, &anchor.rounding);
             transfer = carried_energy(moles, h.value, h.tangent);
         }
     }
@@ -1011,9 +1206,9 @@ void replay_routed_crossings(const EqmomPopulationSchema& schema, const Anchor& 
     };
     const eqmom_source_detail::EqmomOverlap overlap(schema);
     std::vector<Traffic> traffic(crossings.size());
-    const auto point_use = diagnostics ? GasPointUse::Diagnostics : GasPointUse::Admission;
-    for (const auto& route : allocations)
+    for (std::size_t ordinal = 0; ordinal < allocations.size(); ++ordinal)
     {
+        const auto& route = allocations[ordinal];
         if (route.kind != EqmomAllocationKind::FilmDestination)
             continue;
         const auto final = eqmom_join_detail::film_recipient(schema, route);
@@ -1031,10 +1226,12 @@ void replay_routed_crossings(const EqmomPopulationSchema& schema, const Anchor& 
             join.kg[direction].add({route.count, mass});
             join.net_count.add({signed_count});
             join.net_kg.add({signed_count, mass});
-            auto common = anchor.gas_point(mass, route.count, point_use);
+            const GasPointContext context{ordinal, "crossing", &route};
             if (diagnostics)
-                result.interfaces.push_back(
-                    {substep, i + 1, forward ? route.count : 0., forward ? 0. : route.count, std::move(common)});
+                result.interfaces.push_back({substep, i + 1, forward ? route.count : 0., forward ? 0. : route.count,
+                    anchor.gas_point(mass, route.count, GasPointUse::Diagnostics, context)});
+            else
+                anchor.admit_gas_point(mass, route.count, context);
         }
     }
     for (std::size_t i = 0; i < traffic.size(); ++i)
@@ -1071,7 +1268,6 @@ void replay_crossings(const EqmomPopulationSchema& schema, const Anchor& anchor,
         replay_routed_crossings(schema, anchor, crossings, allocations, substep, result, diagnostics);
         return;
     }
-    const auto point_use = diagnostics ? GasPointUse::Diagnostics : GasPointUse::Admission;
     for (std::size_t i = 0; i < crossings.size(); ++i)
     {
         const auto right = i + 1;
@@ -1102,9 +1298,12 @@ void replay_crossings(const EqmomPopulationSchema& schema, const Anchor& anchor,
             // Both incidences share this exact physical mass, composition,
             // capillary branch and caloric provider. One solve is the common
             // thermodynamic value for both sides, hence the paired residual is zero.
-            auto common = anchor.gas_point(mass, gross_scale, point_use);
+            const GasPointContext context{i, "crossing"};
             if (diagnostics)
-                result.interfaces.push_back({substep, right, c.forward_count, c.backward_count, std::move(common)});
+                result.interfaces.push_back({substep, right, c.forward_count, c.backward_count,
+                    anchor.gas_point(mass, gross_scale, GasPointUse::Diagnostics, context)});
+            else
+                anchor.admit_gas_point(mass, gross_scale, context);
         }
     }
 }
@@ -1224,8 +1423,9 @@ void validate_mapped_allocations(const EqmomPopulationSchema& schema, const Eqmo
         std::map<Terminal, std::array<Sum, 2>> terminals;
         std::map<double, std::array<Sum, 2>> products;
         const auto last = schema.segments().size() - 1;
-        for (const auto& a : allocations)
+        for (std::size_t i = 0; i < allocations.size(); ++i)
         {
+            const auto& a = allocations[i];
             const auto expect_product = [&](double kg)
             {
                 if (schema.owning_segment(kg))
@@ -1239,9 +1439,17 @@ void validate_mapped_allocations(const EqmomPopulationSchema& schema, const Eqmo
             switch (a.kind)
             {
                 case Film: {
-                    if (a.product_mass_kg == a.donor_mass_kg)
-                        break;
                     const auto donor = *a.donor_segment;
+                    if (a.product_mass_kg == a.donor_mass_kg)
+                    {
+                        if (a.product_mass_kg == schema.segments().front().lower_mass_kg &&
+                            i + 1 < allocations.size() && allocations[i + 1].kind == LowerOutlet)
+                        {
+                            apply(donor, a.donor_mass_kg, -a.count);
+                            terminals[{LowerOutlet, donor, a.product_mass_kg}][0] += a.count;
+                        }
+                        break;
+                    }
                     apply(donor, a.donor_mass_kg, -a.count);
                     const auto route = routing.route(donor, a.donor_mass_kg, a.product_mass_kg, a.count);
                     if (route.outlet == eqmom_source_detail::OverlapOutlet::None)
@@ -1534,7 +1742,7 @@ EqmomThermalReplayEvaluation eqmom_thermal_detail::evaluate_eqmom_thermal_replay
         seed = state.temperature_K;
         result.anchors.push_back({record.step_id, record.substep_id, state.temperature_K, state.dtemperature_dp_l,
             state.total_volume_m3, state.total_internal_energy_J});
-        const Anchor anchor{config, state, fractions, carrier_pressure_pa};
+        const Anchor anchor{config, state, fractions, carrier_pressure_pa, record, j};
         auto allocations = std::span<const EqmomFrozenAllocationReceipt>(record.allocations);
         const auto* tape = eqmom_join_detail::native_replay(input.substeps[j]);
         const bool stream_collisions =
@@ -1576,10 +1784,10 @@ EqmomThermalReplayEvaluation eqmom_thermal_detail::evaluate_eqmom_thermal_replay
         if (stream_collisions)
         {
             require(number > 0, "An empty EQMOM predecessor has no original material allocation.");
-            CollisionDonorChecks donors;
+            std::size_t ordinal = 0;
             tape->visit(
                 schema, record, [&](const auto& a)
-                { replay_allocation(schema, anchor, a, j, 0, changes, external, result, nullptr, {}, false, &donors); },
+                { replay_allocation(schema, anchor, a, j, ordinal++, changes, external, result, nullptr, {}, false); },
                 true);
         }
         if (!tape || controls.retain_diagnostics)

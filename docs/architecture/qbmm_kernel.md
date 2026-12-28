@@ -356,7 +356,12 @@ pressure tangent. It streams collision events and reuses a local film
 expansion buffer within the probe. Only the current stage's populated
 prefix participates in replay. A gas donor remains available for energy
 transfer when a hard-cut film has a negative mole change but the two
-rounded masses coincide. The public thermal evaluator also reconstructs
+rounded masses coincide. A bounded table at each replay anchor reuses the solved single-bubble
+gas state, intrinsic enthalpies and tangents only for identical binary64
+mass. Each use validates the count and supplies its own multiplicity.
+A changed or unknown rounding mode disables reuse for the rest of that
+anchor. No table survives the stage or pressure probe.
+The public thermal evaluator also reconstructs
 per-allocation diagnostics. See the [native receipt contract](low_mach_eqmom_integration.md#native-replay-ownership).
 
 #### Collision donor measure
@@ -369,7 +374,7 @@ bound can use its positive stationary complement to reconcile both marginals.
 
 For a law with `segment_pair_bound`, certify every occupied pair in
 both directions, and intersect with any occupied prefix certificate
-through the higher label. At each Euler evaluation the donor fraction
+through the higher label. In continuous cubature the donor fraction
 $\Delta t\sum_j N_j\widehat K_{ij}/V$ uses compensated products and the
 current native segment counts. The joint withdrawal bound must be below
 one for every occupied donor. A trace contributes its own count as a
@@ -382,8 +387,13 @@ Set `batch.collision_measure = EqmomCollisionMeasure::Secondary` explicitly
 to model encounters between the certified secondary nodes. This choice
 defines a discrete source measure throughout a trial. Each predictor and
 accepted stage rebuilds its own nodes. Count every unordered pair once,
-with half weight on the diagonal. Reserve the independent partner sum at
-each node and check both marginals against the emitted events. Breakup
+with half weight on the diagonal. Before emitting events, require
+$\Delta t (\sum_j w_j K(m_i,m_j)/V + f_b(m_i)) < 1$ at every frozen
+node $i$, with zero breakup frequency when disabled. Use scaled,
+compensated products and require exactly symmetric finite nonnegative
+rates. Pair certificates still bound each evaluation. The actual partner
+sum controls subdivision. Rebuild reservations on each Euler evaluation
+and retry, and check both marginals against the emitted events. Breakup
 uses the same donor nodes and the original daughter integration. The mode
 excludes prescribed growth and independent disappearance. The film operator
 is unchanged.

@@ -481,32 +481,46 @@ FilmAllocations allocate_film_routes(SourceWork& work, const FilmInputs& inputs,
                 "EQMOM overlap film lower exit requires a dissolved outlet.");
         const auto destination = schema.owning_segment(mass);
         all_exit_lower &= lower_exit || (complete_dissolution && mass == 0);
+        // The unconstrained map decides which bubbles exit and supplies the
+        // dissolved solve. Split an exiting donor's original debit at first
+        // passage, even when the map would leave no positive mass.
+        const bool first_passage = complete_dissolution && lower_mass > 0. && lower_exit;
+        const double product = first_passage ? lower_mass : mass;
         EqmomFrozenAllocationReceipt resize{
-            EqmomAllocationKind::Film, p.weight, p.segment_index, {}, p.physical_mass_kg, 0, mass};
+            EqmomAllocationKind::Film, p.weight, p.segment_index, {}, p.physical_mass_kg, 0, product};
         if (grouped)
         {
             material.add(p.weight, p.physical_mass_kg, mass, lower_mass, route.has_value());
             if (work.retain_replay)
             {
-                packet[species] = film_node_moles(schema, species, p.weight, mass - p.physical_mass_kg);
+                packet[species] = film_node_moles(schema, species, p.weight, product - p.physical_mass_kg);
                 work.receipt(std::move(resize), &dissolved_counterpart, packet);
             }
         }
         else
         {
-            packet[species] = amount;
+            packet[species] =
+                first_passage ? film_node_moles(schema, species, p.weight, product - p.physical_mass_kg) : amount;
             work.material(std::move(resize), dissolved_counterpart, 0, packet, false);
+            // The discrete root was solved with the original, inventory-limited withdrawal.
             net += amount;
         }
 
-        if (grouped && mass > 0 && lower_exit)
+        if (lower_exit && product > 0. && (grouped || first_passage))
         {
             work.outlet += p.weight;
             EqmomFrozenAllocationReceipt terminal{
-                EqmomAllocationKind::LowerOutlet, p.weight, p.segment_index, {}, mass};
-            if (work.retain_replay)
-                packet[species] = film_node_moles(schema, species, p.weight, -mass);
-            work.receipt(std::move(terminal), &dissolved_counterpart, packet, true);
+                EqmomAllocationKind::LowerOutlet, p.weight, p.segment_index, {}, product};
+            if (work.retain_replay || !grouped)
+                packet[species] = film_node_moles(schema, species, p.weight, -product);
+            if (grouped)
+                work.receipt(std::move(terminal), &dissolved_counterpart, packet, true);
+            else
+            {
+                work.material(std::move(terminal), dissolved_counterpart, 0, packet, false);
+                if (work.retain_replay)
+                    work.record.dissolved_film->includes_lower_outlet = true;
+            }
         }
         else if (route && !lower_exit)
         {

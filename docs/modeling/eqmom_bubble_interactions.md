@@ -142,7 +142,7 @@ the next stage and every retry start with fresh rates. The marginal and
 event sums keep their original order and diagonal weights. Wrapped and
 custom kernels still undergo independent checks at every use.
 
-For incoming segment counts $N_j$, the upper bound on the fraction
+For continuous cubature with incoming segment counts $N_j$, the upper bound on the fraction
 withdrawn by coalescence from segment $i$ is
 
 $$
@@ -157,9 +157,13 @@ usual half weight applies to same-segment pairs. The reserved marginals must
 match both contributions together. Refinement still checks the actual
 collision marginals and routed products. With prescribed characteristic
 growth, use the actual per-donor rate reservation so that growth can act
-on the unconsumed population. Secondary collisions use the actual
-withdrawals on their certified quadrature nodes after the joint withdrawal
-bound is checked.
+on the unconsumed population.
+
+For secondary collisions the same certificates constrain kernel values.
+Each node reserves its actual partner sum plus its breakup fraction.
+Every joint fraction must be strictly below one before any allocation.
+A rare donor still checks every populated partner. A loose support
+maximum alone cannot force subdivision of the discrete measure.
 
 ## CapillaryWeber
 

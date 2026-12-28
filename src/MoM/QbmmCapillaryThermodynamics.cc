@@ -349,10 +349,10 @@ QbmmCapillaryNodeState solve_node(const MixtureThermodynamics& gas, std::span<co
     }
     // The tension callback has already run. Reuse only values evaluated in
     // round-to-nearest, with no further supplied callbacks in this pressure solve.
-    if (cache && std::fegetround() != FE_TONEAREST)
+    if (cache && ((rounding && *rounding < 0) || std::fegetround() != FE_TONEAREST))
         cache = nullptr;
     auto sample = solve_pressure(gas, mole_fractions, mass_kg, temperature_K, carrier_pressure_pa,
-        tension.sigma_N_per_m, interval, branch.pressure_seed_pa, cache, rounding);
+        tension.sigma_N_per_m, interval, branch.pressure_seed_pa, cache, cache ? nullptr : rounding);
     return node_state(std::move(sample), mass_kg, count, carrier_pressure_pa, tension);
 }
 } // namespace
@@ -391,10 +391,10 @@ qbmm_capillary_detail::CapillaryGasSamples::CapillaryGasSamples(
 
 QbmmCapillaryNodeState qbmm_capillary_detail::CapillaryGasSamples::solve(const SurfaceTensionLaw& surface_tension,
     double mass, double count, double carrier_pressure, const QbmmCapillaryBranchOptions& branch,
-    QbmmCapillaryEnergyBasis basis)
+    QbmmCapillaryEnergyBasis basis, int* rounding)
 {
     return solve_node(d_gas, d_fractions, surface_tension, mass, count, d_temperature, carrier_pressure, branch, basis,
-        d_points ? &*d_points : nullptr);
+        d_points ? &*d_points : nullptr, rounding);
 }
 
 QbmmCapillaryFamilyState solve_qbmm_capillary_family(const QbmmPopulationSchema& schema, QbmmCellView cell,

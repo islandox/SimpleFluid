@@ -176,7 +176,21 @@ reproduce the analytic restricted raw moments and the native physical kg.
 
 Continuous film panels also split at probe-bracketed zero-transfer preimages, where the equilibrium concentration equals the dissolved concentration. The root search ends at adjacent binary64 coordinates. For native cubic Beta1 and for Beta donors in an overlap chain it can also stop once the entire bracket snaps to the same panel edge, before an interior probe rounds to an excluded physical endpoint. The trial solve retains the analytic lower-exit mass, and the accepted panels retain the predecessor-moment and physical-kg checks.
 
-Continuous panel film groups material by uptake, surviving shrinkage, and lower exit before converting the compensated kg sum of each route to native moles. The film and terminal legs of a lower exit debit the same original donor inventory. The coupled balance, original donor reservations, and paired family and dissolved entries use the grouped amounts. Each group carries its signed binary-scaled kg balance and the opposite dissolved balance through the common receipt, including mass below the native mole lattice. Thermal replay reconstructs the groups from the panel nodes. It evaluates gas enthalpy and its pressure tangent at each donor's capillary pressure and evaluates lower-outlet surface energy at the post-film terminal mass.
+Continuous panel film groups material by uptake, surviving shrinkage, and lower exit before converting the compensated kg sum of each route to native moles. The film and terminal legs of a lower exit debit the same original donor inventory. The coupled balance, original donor reservations, and paired family and dissolved entries use the grouped amounts. Each group carries its signed binary-scaled kg balance and the opposite dissolved balance through the common receipt, including mass below the native mole lattice. Thermal replay reconstructs the groups from the panel nodes. It evaluates gas enthalpy and its pressure tangent at each donor's capillary pressure.
+
+With a positive physical minimum and a dissolved lower outlet, a shrinking
+bubble that exits follows two legs. Film transfers the difference between
+the donor mass and the minimum, then the lower outlet returns the minimum
+to solution and removes the count. The unconstrained endpoint determines
+exit and the original inventory still governs the dissolved solve, even
+for complete dissolution. A donor already at the minimum has a zero-length
+film leg when exiting. A stationary donor at that mass survives. The
+paired outlet distinguishes these cases in replay.
+
+The terminal gas enthalpy, surface redistribution $-2 N \sigma A / 3$ and
+their pressure derivatives use the first-passage mass. Replay honors the
+actual masses in supplied records, including earlier terminal geometries.
+Every positive mass must pass the original capillary domain checks.
 
 For a chain with smooth joins, all occupied segments contribute to one film solve in increments from the original dissolved stock. The film drive retains the compensated difference between the original stock and each probe's equilibrium stock. The sum with the trial increment retains representable changes in bubble mass even when the published dissolved stock rounds to its original value. Each final branch reaches its destination native moment block at the resolved post-step kg. At intermediate joins, directional kg, paired impulse and capillary replay use the conditional crossing mass of each traversed band. A hard join uses cut mass even in a mixed chain. Serial and detached Boussinesq previews use the same splitter, gross join totals, and material exchanges as full replay.
 

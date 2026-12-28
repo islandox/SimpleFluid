@@ -34,11 +34,17 @@ public:
     {
         const bool exits =
             product_kg < lower_cut_kg || (inclusive_lower && product_kg == lower_cut_kg && product_kg < donor_kg);
-        const double change = exits ? -donor_kg : product_kg - donor_kg;
+        if (exits)
+            return add_lower_exit(count, donor_kg);
+        const double change = product_kg - donor_kg;
         if (change == 0)
             return;
-        append(d_routes[exits ? 2 : change < 0 ? 1 : 0],
-            eqmom_coordinate_detail::ScaledMass::product({count, change}));
+        append(d_routes[change < 0 ? 1 : 0], eqmom_coordinate_detail::ScaledMass::product({count, change}));
+    }
+
+    void add_lower_exit(double count, double donor_kg)
+    {
+        append(d_routes[2], eqmom_coordinate_detail::ScaledMass::product({count, -donor_kg}));
     }
 
     void subtract_lower_exit_mass(const EqmomSegmentCoordinate& coordinate, std::span<const double> moments)
@@ -64,8 +70,8 @@ public:
             const double scaled = mass_product_ratio(mantissa, 1., 1., schema.mass_scale_kg(), route.exponent);
             // Use the ordinary composition certificate where both lattices resolve the packet.
             // For a smaller packet its paired scaled balance retains the part lost at native rounding.
-            const double moles = std::isnormal(scaled) && std::isnormal(native)
-                                     ? schema.species_moles(scaled)[species] : native;
+            const double moles =
+                std::isnormal(scaled) && std::isnormal(native) ? schema.species_moles(scaled)[species] : native;
             result[i] = {moles, route.mantissa.components(), route.exponent};
         }
         return result;
@@ -80,8 +86,8 @@ private:
         {
             const auto [high, low] = route.mantissa.components();
             const int shift = route.exponent - term.exponent;
-            route.mantissa = eqmom_coordinate_detail::Sum::from_components(
-                std::scalbn(high, shift), std::scalbn(low, shift));
+            route.mantissa =
+                eqmom_coordinate_detail::Sum::from_components(std::scalbn(high, shift), std::scalbn(low, shift));
             route.exponent = term.exponent;
         }
         term.append_to(route.mantissa, route.exponent);

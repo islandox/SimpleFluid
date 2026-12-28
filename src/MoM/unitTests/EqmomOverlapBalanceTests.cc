@@ -939,15 +939,14 @@ TEST(EqmomOverlapTest, NativePositiveLowerExitReturnsFilmAndResidualHydrogenOnce
         else
         {
             ASSERT_EQ(item.kind, EqmomAllocationKind::LowerOutlet);
-            EXPECT_GT(item.donor_mass_kg, 0.);
-            EXPECT_LT(item.donor_mass_kg, minimum);
+            EXPECT_EQ(item.donor_mass_kg, minimum);
             exited += item.count;
             terminal_kg += item.count * item.donor_mass_kg;
         }
     }
     EXPECT_NEAR(exited.value(), 1., tol);
     EXPECT_GT(film_kg.value(), 0.);
-    EXPECT_GT(terminal_kg.value(), 0.);
+    EXPECT_NEAR(terminal_kg.value(), minimum, tol * minimum);
     EXPECT_NEAR((film_kg.value() + terminal_kg.value()) / eqmom_test::hydrogen_kg_per_mol, initial, tol * initial);
 }
 } // namespace

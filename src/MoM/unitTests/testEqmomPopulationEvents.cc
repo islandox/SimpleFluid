@@ -898,10 +898,11 @@ TEST(EqmomPopulationEventsTest, CompleteFilmDissolutionSuppliesTheSurvivingSampl
     ASSERT_TRUE(record.dissolved_film);
     EXPECT_FALSE(record.dissolved_film->exhausted_original_stock);
     ASSERT_EQ(record.allocations.size(), 3u);
-    EXPECT_EQ(record.allocations[0].family_mole_change, std::vector{-.75});
-    EXPECT_EQ(record.allocations[0].product_mass_kg, 0.);
+    EXPECT_EQ(record.allocations[0].family_mole_change, std::vector{-.25});
+    EXPECT_EQ(record.allocations[0].product_mass_kg, .5);
     EXPECT_EQ(record.allocations[1].kind, EqmomAllocationKind::LowerOutlet);
-    EXPECT_TRUE(record.allocations[1].family_mole_change.empty());
+    EXPECT_EQ(record.allocations[1].donor_mass_kg, .5);
+    EXPECT_EQ(record.allocations[1].family_mole_change, std::vector{-.5});
     EXPECT_EQ(record.allocations[2].family_mole_change, std::vector{.375});
     EXPECT_EQ(record.allocations[2].product_mass_kg, 3.375);
 }
@@ -1112,7 +1113,7 @@ TEST(EqmomPopulationEventsTest, NonmonotoneContinuousFilmRetainsBothSurvivingInt
         }
         else
         {
-            EXPECT_LT(entry.product_mass_kg, 1.);
+            EXPECT_EQ(entry.product_mass_kg, 1.);
             exited += entry.count;
         }
     }
@@ -1186,7 +1187,7 @@ TEST(EqmomPopulationEventsTest, ClosedFilmOutletExtinctionSurvivesStepDoubling)
         std::ranges::find(second.allocations, EqmomAllocationKind::LowerOutlet, &EqmomFrozenAllocationReceipt::kind);
     ASSERT_NE(outlet, second.allocations.end());
     EXPECT_EQ(outlet->count, 1.);
-    EXPECT_NEAR(outlet->donor_mass_kg, .55 - (.6 - .2) / 3., 2e-15);
+    EXPECT_EQ(outlet->donor_mass_kg, .5);
 }
 
 TEST(EqmomPopulationEventsTest, FilmExactlyAtZeroNeedsNoMaterialOutlet)
@@ -1949,12 +1950,110 @@ TEST(EqmomSegmentPairBoundsTest, SecondaryWithdrawalScalesTheWholeFraction)
     auto events = batch(schema, 0x1p1000);
     events.bulk_volume_m3 = 0x1p-50;
     events.collision_measure = EqmomCollisionMeasure::Secondary;
-    events.coalescence.kernel = [](double, double) { return 0x1p-1000; };
-    events.coalescence.segment_pair_bound = [](const auto&, std::size_t, std::size_t) { return 0x1p-1000; };
-    const auto result = advance_eqmom_population(schema, input.species, input.population, events);
+    for (const bool custom_kernel : {false, true})
+    {
+        SCOPED_TRACE(custom_kernel);
+        if (custom_kernel)
+        {
+            events.coalescence = {};
+            events.coalescence.kernel = [](double, double) { return 0x1p-1000; };
+            events.coalescence.segment_pair_bound = [](const auto&, std::size_t, std::size_t) { return 0x1p-1000; };
+        }
+        else
+            events.coalescence.constant = 0x1p-1000;
+        const auto result = advance_eqmom_population(schema, input.species, input.population, events);
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        EXPECT_EQ(result.replay.front()->coalescence_count, n / 4.);
+        EXPECT_EQ(result.endpoint->population.number, 3. * n / 4.);
+    }
+}
+
+TEST(EqmomSegmentPairBoundsTest, SecondaryTraceDonorUsesActualPartnerRatesWithoutSubdividing)
+{
+    const auto schema = make_family({0., 1., 2., inf});
+    constexpr double dominant = 0x1p33, trace = 0x1p-106, rate = 0x1p-50;
+    const auto pre = initial(schema, dominant, .5 * dominant,
+        {{dominant, .5 * dominant, .25 * dominant, 0., 0., 0., trace, 2. * trace, 4. * trace}});
+    auto events = batch(schema, 1.);
+    std::size_t calls = 0;
+    events.coalescence.kernel = [&](double x, double y)
+    {
+        ++calls;
+        return (x < 1.) != (y < 1.) ? rate : 0.;
+    };
+    events.coalescence.segment_pair_bound = [](const auto&, std::size_t r, std::size_t s)
+    { return r == 0 && s == 0 ? 0. : 1.; };
+
+    const auto continuous = advance_eqmom_population(schema, pre.species, pre.population, events);
+    ASSERT_EQ(continuous.status, Status::CountDonorOverdraw) << continuous.diagnostic;
+    ASSERT_TRUE(continuous.shortfall);
+    EXPECT_EQ(continuous.shortfall->segment, 2u);
+    EXPECT_FALSE(continuous.shortfall->sample);
+    EXPECT_EQ(calls, 0u);
+
+    events.collision_measure = EqmomCollisionMeasure::Secondary;
+    EqmomSubstepControls controls;
+    controls.absolute_moment_tolerance = 0.;
+    controls.max_halvings = 0;
+    const auto result = advance_eqmom_population_substepped(schema, pre.species, pre.population, events, controls);
     ASSERT_TRUE(result.accepted()) << result.diagnostic;
-    EXPECT_EQ(result.replay.front()->coalescence_count, n / 4.);
-    EXPECT_EQ(result.endpoint->population.number, 3. * n / 4.);
+    EXPECT_EQ(result.attempted_steps, 3u);
+    EXPECT_EQ(result.refinements, 0u);
+    ASSERT_EQ(result.replay.size(), 2u);
+    const double mergers = (rate * dominant) * trace;
+    for (const auto& step : result.replay)
+        near_source(step->coalescence_count, .5 * mergers);
+    near_source(result.endpoint->moments.segment(schema, 2).front(), trace);
+    EXPECT_EQ(result.endpoint->species.dispersedPopulations.front().amounts,
+        pre.species.dispersedPopulations.front().amounts);
+}
+
+TEST(EqmomSegmentPairBoundsTest, SecondaryRejectsJointOverdrawBeforeEvaluatingDaughters)
+{
+    const auto schema = make_family({0., 1., inf});
+    const auto pre = two_segment_collision_stock(schema, 4., 2.);
+    auto events = batch(schema, 1.);
+    events.collision_measure = EqmomCollisionMeasure::Secondary;
+    events.coalescence.kernel = [](double x, double y) { return (x < 1.) != (y < 1.) ? .125 : 0.; };
+    events.coalescence.support_bound = .125;
+    for (const double split : {.5, .625})
+    {
+        SCOPED_TRACE(split);
+        events.breakup = EqmomBreakupLaw{[=](double x, auto) { return x < 1. ? .125 : split; }, {1., 1.},
+            [](double, double, auto)
+            {
+                ADD_FAILURE() << "No breakup allocation may be planned until all donors pass joint reservation.";
+                return 1.;
+            },
+            {}};
+        const auto result = advance_eqmom_population(schema, pre.species, pre.population, events);
+        ASSERT_EQ(result.status, Status::CountDonorOverdraw) << result.diagnostic;
+        ASSERT_TRUE(result.shortfall);
+        EXPECT_EQ(result.shortfall->segment, 1u);
+        EXPECT_EQ(result.shortfall->sample, 1u);
+        EXPECT_EQ(result.shortfall->available, 2.);
+        EXPECT_EQ(result.shortfall->requested, 2. * (.5 + split));
+        EXPECT_FALSE(result.endpoint);
+        EXPECT_TRUE(result.replay.empty());
+    }
+}
+
+TEST(EqmomSegmentPairBoundsTest, SecondaryRequiresFiniteNonnegativeAndExactlySymmetricRates)
+{
+    const auto schema = make_family({0., 1., inf});
+    const auto pre = two_segment_collision_stock(schema, 1., 1.);
+    auto events = batch(schema, .125);
+    events.collision_measure = EqmomCollisionMeasure::Secondary;
+    events.coalescence.support_bound = .25;
+    for (const double bad : {-1., inf, std::numeric_limits<double>::quiet_NaN(), std::nextafter(.125, .25)})
+    {
+        SCOPED_TRACE(bad);
+        events.coalescence.kernel = [=](double x, double y) { return x < y ? bad : .125; };
+        const auto result = advance_eqmom_population(schema, pre.species, pre.population, events);
+        EXPECT_EQ(result.status, Status::InvalidInput) << result.diagnostic;
+        EXPECT_FALSE(result.endpoint);
+        EXPECT_TRUE(result.replay.empty());
+    }
 }
 
 TEST(EqmomSegmentPairBoundsTest, SecondaryFallbackUsesBothNodeMaximaAndIntersectsFinitePrefixes)
@@ -1998,8 +2097,7 @@ TEST(EqmomSegmentPairBoundsTest, SecondaryFallbackUsesBothNodeMaximaAndIntersect
         EXPECT_EQ(calls, (std::vector<std::pair<double, double>>{{.5, largest}, {largest, .5}, {largest, largest}}));
         EXPECT_EQ(work.coalescence_pair_bounds[0], (std::vector<double>{.125, .5}));
         EXPECT_EQ(work.coalescence_pair_bounds[1], (std::vector<double>{.5, capped_prefix ? .75 : 1.}));
-        EXPECT_EQ(work.coalescence_pair_fractions[0].value(), .25 * (.125 + .5));
-        EXPECT_EQ(work.coalescence_pair_fractions[1].value(), .25 * (.5 + (capped_prefix ? .75 : 1.)));
+        EXPECT_TRUE(work.coalescence_pair_fractions.empty());
     }
 
     // An occupied label without a valid secondary rule cannot borrow another label's maximum.
@@ -2049,7 +2147,42 @@ TEST(EqmomSegmentPairBoundsTest, SecondaryFallbackRejectsMissingInvalidOrUnderst
     law.mass_pair_bound = [](double, double) { return .125; };
     reject(Status::InvalidInput);
     law.mass_pair_bound = [](double, double) { return 4.; };
-    reject(Status::CountDonorOverdraw); // The tail must reserve against both segments before sampling.
+    const auto accepted = advance_eqmom_population(schema, pre.species, pre.population, events);
+    ASSERT_TRUE(accepted.accepted()) << accepted.diagnostic;
+    near_source(accepted.replay.front()->coalescence_count, .0625);
+}
+
+TEST(EqmomSegmentPairBoundsTest, SecondaryCorrectorRechecksActualWithdrawalsFromNewTailDonors)
+{
+    const auto schema = make_family({0., 1., inf});
+    const auto pre = dirac(schema, .75);
+    auto events = batch(schema, 1.);
+    events.collision_measure = EqmomCollisionMeasure::Secondary;
+    events.film = EqmomImplicitFilm{7, 1., [](const auto&, auto)
+        {
+            ADD_FAILURE() << "Film may run only after the collision corrector passes.";
+            return EqmomFilmValues{0., 1., 0.};
+        }};
+    events.coalescence.kernel = [](double x, double y)
+    {
+        if ((x < 1.) != (y < 1.))
+            return 3.;
+        return x < 1. ? .5 : 0.;
+    };
+    events.coalescence.segment_pair_bound = [](const auto&, std::size_t, std::size_t) { return 4.; };
+
+    // The first Euler step creates 1/8 new tail donors and leaves 3/4
+    // of the original donors. Their cross rate gives the tail a 9/8 debit.
+    const auto result = advance_eqmom_population(schema, pre.species, pre.population, events);
+    EXPECT_EQ(result.status, Status::CountDonorOverdraw) << result.diagnostic;
+    EXPECT_TRUE(result.diagnostic.starts_with("First collision"));
+    ASSERT_TRUE(result.shortfall);
+    EXPECT_EQ(result.shortfall->segment, 1u);
+    EXPECT_EQ(result.shortfall->sample, 1u);
+    EXPECT_EQ(result.shortfall->available, .125);
+    EXPECT_EQ(result.shortfall->requested, .125 * 1.125);
+    EXPECT_FALSE(result.endpoint);
+    EXPECT_TRUE(result.replay.empty());
 }
 
 TEST(EqmomSegmentPairBoundsTest, SecondaryCorrectorRecertifiesTheShiftedTailBeforeSampling)
@@ -3394,7 +3527,6 @@ TEST(EqmomPopulationEventsTest, CapturedCelataFilmPreservesConvergedSourceAndExi
         double dissolved, dispersed;
         std::array<double, 5> signed_change;
         std::array<double, 3> grouped_moles;
-        double terminal_kg;
     };
     // Integrate the three-component cell 24420 density independently on panels
     // split at the outlet and zero exchange. Gauss–Legendre orders 32, 64 and 96
@@ -3404,13 +3536,13 @@ TEST(EqmomPopulationEventsTest, CapturedCelataFilmPreservesConvergedSourceAndExi
     const std::array references{
         Reference{1.1672487934871748e-05, 2.210206136549371e-08,
             {-364388.8615395337, -208776.96224056365, -79.92468050113536, 1.6561519860777716, .01151311801394393},
-            {1.4039385458012912e-10, -1.4865343479328474e-10, -4.8224017708619487e-14}, 6.323257968928279e-17},
+            {1.4039385458012912e-10, -1.4865343479328474e-10, -4.8224017708619487e-14}},
         Reference{1.1548582709860689e-05, 1.7572973495308535e-07,
             {-142939780.61796352, 21269.42203967048, 311.67808032569695, 3.4022172364874299, .034696728558445286},
-            {1.117881588820298e-10, -2.0406322043769249e-13, -1.3397687445943257e-11}, 2.5907615226304098e-14},
+            {1.117881588820298e-10, -2.0406322043769249e-13, -1.3397687445943257e-11}},
         Reference{1.1534644203569712e-05, 1.8966824124406294e-07,
             {-211865731.57750249, 2752746.4149491233, 38819.513909169895, 430.48067213535575, 4.456457761242234},
-            {1.4059075478326964e-08, -3.0332298726529383e-13, -2.2079456148709169e-11}, 9.0342379518927982e-17}};
+            {1.4059075478326964e-08, -3.0332298726529383e-13, -2.2079456148709169e-11}}};
     for (std::size_t i = 0; i < references.size(); ++i)
     {
         const auto schema = i == 0 ? eqmom_test::annular_source_schema() : eqmom_test::annular_frozen_source_schema();
@@ -3444,12 +3576,13 @@ TEST(EqmomPopulationEventsTest, CapturedCelataFilmPreservesConvergedSourceAndExi
             ASSERT_EQ(film.kind, EqmomAllocationKind::Film);
             ASSERT_GT(film.count, 0.);
             const Rational count(film.count), old_mass(film.donor_mass_kg), new_mass(film.product_mass_kg);
-            if (film.product_mass_kg < schema.segments().front().lower_mass_kg)
+            if (j + 1 < record.allocations.size() && record.allocations[j + 1].kind == EqmomAllocationKind::LowerOutlet)
             {
                 ASSERT_LT(j + 1, record.allocations.size());
                 const auto& exit = record.allocations[++j];
                 ASSERT_EQ(exit.kind, EqmomAllocationKind::LowerOutlet);
                 EXPECT_EQ(exit.count, film.count);
+                EXPECT_EQ(film.product_mass_kg, schema.segments().front().lower_mass_kg);
                 EXPECT_EQ(exit.donor_mass_kg, film.product_mass_kg);
                 route_kg[2] -= count * old_mass;
                 exit_count += exit.count;
@@ -3459,7 +3592,7 @@ TEST(EqmomPopulationEventsTest, CapturedCelataFilmPreservesConvergedSourceAndExi
                 route_kg[new_mass > old_mass ? 0 : 1] += count * (new_mass - old_mass);
         }
         near_source(exit_count.value(), -reference.signed_change[0], source_roundoff);
-        near_source(terminal_kg.value(), reference.terminal_kg, 2e-9);
+        near_source(terminal_kg.value(), -reference.signed_change[0] * schema.segments().front().lower_mass_kg, 2e-9);
         for (std::size_t route = 0; route < groups.size(); ++route)
         {
             check_film_group(groups[route], route_kg[route], schema.mixture_molar_mass_kg_per_mol());
@@ -3550,7 +3683,8 @@ TEST(EqmomCoordinateSourceTest, ContinuousFilmGroupsUnrepresentableTerminalNodes
             {
                 film_count += allocation.count;
                 const Rational donor(allocation.donor_mass_kg), product(allocation.product_mass_kg);
-                if (allocation.product_mass_kg < lower)
+                EXPECT_GE(allocation.product_mass_kg, lower);
+                if (allocation.product_mass_kg == lower)
                     lower_kg -= Rational(allocation.count) * donor;
                 else
                     surviving_kg += Rational(allocation.count) * (product - donor);
