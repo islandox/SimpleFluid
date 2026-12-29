@@ -371,9 +371,9 @@ public:
     struct FourierFaceResolution
     {
         Pack::global_ordinal_type geometry_identity;
-        double energy;             ///< Exact signed energy received by this owned cell, J.
-        double decrease, increase; ///< Distances to the temperature-operand interval endpoints, J.
-        double thermal_scale = 0;  ///< Supplied G times dt times the larger absolute contact temperature, J.
+        double energy;                  ///< Exact signed energy received by this owned cell, J.
+        double decrease, increase;      ///< Distances to the temperature-operand interval endpoints, J.
+        double thermal_scale = 0;       ///< Supplied G times dt times the larger absolute contact temperature, J.
         int thermal_scale_exponent = 0; ///< Multiply by 2^exponent for scales outside the normal binary64 range.
     };
     class FourierGrossResolution
@@ -1184,8 +1184,6 @@ private:
         PlanarMotion& motion, PlanarMotionFrame& frame, std::uint64_t live_epoch);
     SIMPLEFLUID_SOLVERS_LOCAL static PlanarMotion::Authority planar_motion_authority(
         const PlanarMotion& motion) noexcept;
-    SIMPLEFLUID_SOLVERS_LOCAL void restore_accepted_after_motion(
-        PlanarMotion& motion, std::span<const double> absolute_flux, PlanarMotionFrame& accepted_frame);
     SIMPLEFLUID_SOLVERS_LOCAL void rollback_planar_geometry(PlanarMotion& motion, PlanarMotionFrame& accepted_frame);
     SIMPLEFLUID_SOLVERS_LOCAL ControllerLease acquire_controller_for(std::string_view signature,
         bool legacy_compatible = true, std::optional<Vector> body_acceleration = {},

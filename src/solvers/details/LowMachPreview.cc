@@ -19,7 +19,6 @@
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
-#include <exception>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -614,21 +613,9 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::rollback()
 {
     if (d->turbulence)
         d->turbulence->restore_accepted();
-    std::exception_ptr restore_error;
+    // The corrector updates only private flow fields. The next
+    // preview initializes them from the accepted state before use.
     if (vessel_thermal)
-    {
-        try
-        {
-            vessel_thermal->restore_substep_baseline(mesh);
-        }
-        catch (...)
-        {
-            restore_error = std::current_exception();
-        }
-    }
-    d->publish_fields(accepted, false, ale ? ale->old_cell_volumes() : std::span<const double>{});
-    // A rejected height can be retried only after a successful rollback.
-    if (restore_error)
-        std::rethrow_exception(restore_error);
+        vessel_thermal->restore_substep_baseline(mesh);
 }
 } // namespace SimpleFluid::Reacting

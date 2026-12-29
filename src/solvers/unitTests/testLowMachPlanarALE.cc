@@ -306,7 +306,13 @@ TEST(LowMachPlanarALETest, RetainedMovingTrialRestagesExactlyWithoutCallingSourc
         EXPECT_EQ(*f.source_calls, source);
         expect_same(f.flow->state(), trial.state());
         expect_publication(f, trial.state(), trial.owned_volume_flux());
-        EXPECT_ANY_THROW((void) f.flow->preview_ale_with_sources(.001, motion, 1.00002, f.provider(true)));
+        const auto next = f.flow->preview_ale_with_sources(.001, motion, 1.00002, f.provider());
+        expect_publication(f, trial.state(), trial.owned_volume_flux());
+        EXPECT_ANY_THROW((void) f.flow->preview_ale_with_sources(.001, motion, 1.00003, f.provider(true)));
+        expect_publication(f, trial.state(), trial.owned_volume_flux());
+        const auto retry = f.flow->preview_ale_with_sources(.001, motion, 1.00002, f.provider());
+        expect_same(retry.state(), next.state());
+        EXPECT_TRUE(std::ranges::equal(retry.owned_volume_flux(), next.owned_volume_flux()));
         expect_publication(f, trial.state(), trial.owned_volume_flux());
         EXPECT_FALSE(motion.has_active_trial());
         double count = 0;

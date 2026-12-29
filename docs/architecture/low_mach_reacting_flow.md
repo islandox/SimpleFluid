@@ -63,10 +63,13 @@ and invalidates the previous numeric preconditioner.
 | Final checks | The [physical ledger](../../src/solvers/details/LowMachConservation.cc) checks mass, energy, moments, population numbers, species and momentum before the preview retains the candidate. |
 
 On success, the returned `Trial` owns its candidate, receipts and participant
-snapshots. The solver remains the authority for commit. A failed corrector
-or final check restores the accepted turbulence and flow fields and the
-vessel participant's substep baseline when those paths are active. Planar
-motion and controller rollback remain with their enclosing transactions.
+snapshots. The solver remains the authority for commit. Preview and
+planar commit staging leave the published density, velocity and absolute
+flux intact, including overlap values. A new preview initializes its private
+working fields from the accepted state before reading them. A failed
+corrector or final check restores accepted turbulence and the vessel
+participant's substep baseline when those paths are active. Planar motion
+and controller rollback remain with their enclosing transactions.
 
 ## Linear solver selection
 

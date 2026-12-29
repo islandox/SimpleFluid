@@ -102,18 +102,6 @@ std::shared_ptr<LowMachMixtureSolver::ALEGeometryCertificate> LowMachMixtureSolv
     return result;
 }
 
-void LowMachMixtureSolver::restore_accepted_after_motion(
-    PlanarMotion& motion, std::span<const double> absolute_flux, PlanarMotionFrame& accepted_frame)
-{
-    rollback_planar_geometry(motion, accepted_frame);
-    if (d->initialized)
-        d->publish_fields(d->accepted);
-    for (size_t f = 0; f < absolute_flux.size(); ++f)
-        d->flux.set_owned_value(static_cast<LO>(f), absolute_flux[f]);
-    d->flux.sync_ghosts();
-    // No logical accepted geometry, accepted state or trial_nonce change.
-}
-
 LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_ale(double dt, PlanarMotion& motion, double target_surface,
     const std::vector<CellSources>& sources, const ControllerLease* controller)
 {
@@ -200,16 +188,12 @@ std::optional<LowMachMixtureSolver::Trial> LowMachMixtureSolver::preview_planar_
     const double accepted_surface = certificate->source.surface_elevation();
     viscous_momentum_detail::validate_planar(
         mesh, d->options, axis, accepted_surface, target_surface != accepted_surface, vented != nullptr);
-    std::vector<double> accepted_flux;
     std::vector<qbmm_linear_detail::PlanarFaceGeometry> old_faces;
     std::vector<eqmom_transport_detail::EqmomPlanarFaceGeometry> eqmom_old_faces;
     std::vector<Mesh::Vec3> old_cell_centers;
-    collective_detail::collective_local_validation(mesh, "Planar accepted absolute flux receipt",
+    collective_detail::collective_local_validation(mesh, "Planar accepted transport geometry",
         [&]
         {
-            accepted_flux.resize(mesh.num_owned_faces());
-            for (size_t f = 0; f < accepted_flux.size(); ++f)
-                accepted_flux[f] = d->flux.local_value(static_cast<LO>(f));
             if (explicit_family)
                 old_faces = qbmm_linear_detail::capture_planar_face_geometry(mesh);
             if (sectional)
@@ -264,10 +248,10 @@ std::optional<LowMachMixtureSolver::Trial> LowMachMixtureSolver::preview_planar_
     catch (...)
     {
         const auto failure = std::current_exception();
-        restore_accepted_after_motion(motion, accepted_flux, accepted_frame);
+        rollback_planar_geometry(motion, accepted_frame);
         std::rethrow_exception(failure);
     }
-    restore_accepted_after_motion(motion, accepted_flux, accepted_frame);
+    rollback_planar_geometry(motion, accepted_frame);
     return result;
 }
 
@@ -299,7 +283,7 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
     const auto& mesh = *d->mesh;
     State candidate;
     Diagnostics statistics;
-    std::vector<double> candidate_flux, accepted_flux;
+    std::vector<double> candidate_flux;
     std::shared_ptr<const ALEGeometryCertificate> certificate;
     std::shared_ptr<const QbmmPublication> publication;
     std::shared_ptr<const turbulence_detail::Candidate> turbulence_candidate;
@@ -333,9 +317,6 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
             statistics = trial.statistics;
             candidate_flux = trial.face_flux;
             publication = prepare_qbmm_publication(trial, controller_diagnostics);
-            accepted_flux.resize(mesh.num_owned_faces());
-            for (size_t f = 0; f < accepted_flux.size(); ++f)
-                accepted_flux[f] = d->flux.local_value(static_cast<LO>(f));
         });
     collective_detail::require_uniform_value(mesh, trial.preview_id, "Planar collective trial selection");
     auto accepted_frame = capture_planar_motion_frame(
@@ -364,7 +345,7 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
     catch (...)
     {
         const auto failure = std::current_exception();
-        restore_accepted_after_motion(motion, accepted_flux, accepted_frame);
+        rollback_planar_geometry(motion, accepted_frame);
         std::rethrow_exception(failure);
     }
     d->publish_staged_fields();
@@ -415,6 +396,9 @@ LowMachMixtureSolver::Checkpoint LowMachMixtureSolver::checkpoint(const PlanarMo
 
 void LowMachMixtureSolver::rollback_planar_geometry(PlanarMotion& motion, PlanarMotionFrame& accepted_frame)
 {
+    // Planar motion preserves the maps. Preview and commit staging write
+    // trial_flux and private cell workspaces, leaving the published fields
+    // and their overlap values intact.
     const bool active = motion.has_active_trial();
     const bool preserve = accepted_frame.preserve;
     if (active)
