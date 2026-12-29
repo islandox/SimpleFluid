@@ -16,11 +16,6 @@ inline void observe_rounding(int* mode) noexcept
         *mode = -1;
 }
 
-[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL QbmmCapillaryNodeState solve_node_with_rounding_check(
-    const MixtureThermodynamics& gas, std::span<const double> mole_fractions, const SurfaceTensionLaw& surface_tension,
-    double mass, double count, double temperature, double carrier_pressure, const QbmmCapillaryBranchOptions& branch,
-    QbmmCapillaryEnergyBasis basis, int* rounding);
-
 struct CapillaryPressurePoints
 {
     struct Entry
@@ -35,7 +30,8 @@ struct CapillaryPressurePoints
 class SIMPLEFLUID_SOLVERS_LOCAL CapillaryGasSamples
 {
 public:
-    CapillaryGasSamples(const MixtureThermodynamics& gas, std::span<const double> fractions, double temperature);
+    CapillaryGasSamples(const MixtureThermodynamics& gas, std::span<const double> fractions, double temperature,
+        bool reuse_pressure_points = true);
 
     [[nodiscard]] QbmmCapillaryNodeState solve(const SurfaceTensionLaw& surface_tension, double mass, double count,
         double carrier_pressure, const QbmmCapillaryBranchOptions& branch, QbmmCapillaryEnergyBasis basis,

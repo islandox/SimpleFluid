@@ -792,6 +792,55 @@ void expect_replay_point_bits(const EqmomGasReplayPoint& cached, const EqmomGasR
     compare(cached.enthalpy_pressure_tangent, uncached.enthalpy_pressure_tangent);
 }
 
+TEST(EqmomCapillaryThermodynamicsTest, SharedGasPressureSamplesPreserveDistinctNodes)
+{
+    struct RestoreRounding
+    {
+        int saved = std::fegetround();
+        ~RestoreRounding() { std::fesetround(saved); }
+    } restore;
+    ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+    const family_reference::Population population(8);
+    constexpr ThermodynamicBounds bounds{250., 480., 100., 1e7};
+    const auto gas = make_ideal_gas_mixture(population.species, {{22.5, 300., 250.}}, bounds);
+    const MixtureThermodynamics uncached(population.species, bounds, EOSKind::Gas,
+        [&](double temperature, double pressure, std::span<const double> fractions)
+        { return gas->evaluate(temperature, pressure, fractions); });
+
+    for (const double sigma : {0., .06})
+        for (const bool change_rounding : {false, true})
+        {
+            SCOPED_TRACE(testing::Message() << "sigma=" << sigma << ", change rounding=" << change_rounding);
+            const auto trial = [&](const MixtureThermodynamics& eos)
+            {
+                EXPECT_EQ(std::fesetround(FE_TONEAREST), 0);
+                std::size_t calls = 0;
+                const SurfaceTensionLaw law("shared-pressure-samples", 1, bounds.minimum_temperature,
+                    bounds.maximum_temperature, sigma == 0, [&](double)
+                    {
+                        // The family and first node are sampled before the transition.
+                        if (++calls == 3 && change_rounding)
+                            EXPECT_EQ(std::fesetround(FE_UPWARD), 0);
+                        return SurfaceTensionPoint{sigma, 0.};
+                    });
+                auto result = population.solve(eos, law, 340., 1e5);
+                EXPECT_EQ(calls, population.rule.points.size() + 1);
+                EXPECT_EQ(std::fegetround(), change_rounding ? FE_UPWARD : FE_TONEAREST);
+                return result;
+            };
+            const auto expected = trial(uncached);
+            const auto actual = trial(*gas);
+            ASSERT_EQ(actual.points.size(), population.rule.points.size());
+            ASSERT_EQ(actual.points.size(), expected.points.size());
+            for (std::size_t i = 0; i < actual.points.size(); ++i)
+                expect_replay_point_bits({actual.points[i].node}, {expected.points[i].node});
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(actual.total_volume_m3),
+                std::bit_cast<std::uint64_t>(expected.total_volume_m3));
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(actual.dtotal_volume_dp_l),
+                std::bit_cast<std::uint64_t>(expected.dtotal_volume_dp_l));
+        }
+}
+
 TEST(EqmomThermalReplayTest, CapillaryCachePreservesReceiptBitsAndLatchesProviderRoundingChanges)
 {
     struct RestoreRounding

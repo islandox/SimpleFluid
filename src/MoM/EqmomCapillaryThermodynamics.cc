@@ -272,15 +272,15 @@ EqmomCapillaryFamilyState evaluate_family(const EqmomPopulationSchema& schema, d
     }
 
     result.points.reserve(rule.points.size());
+    qbmm_capillary_detail::CapillaryGasSamples gas_samples(gas, fractions, temperature, rule.points.size() > 1);
     for (const auto& sample : rule.points)
     {
         if (sigma > 0 && (below_branch(sample.physical_mass_kg) || above_branch(sample.physical_mass_kg)))
             throw CapillaryRangeError("EQMOM represented sample is outside the capillary branch mass interval.");
         try
         {
-            result.points.push_back(
-                {sample, qbmm_capillary_detail::solve_node_with_rounding_check(gas, fractions, law,
-                             sample.physical_mass_kg, sample.weight, temperature, pressure, branch, basis, rounding)});
+            result.points.push_back({sample,
+                gas_samples.solve(law, sample.physical_mass_kg, sample.weight, pressure, branch, basis, rounding)});
         }
         catch (const std::domain_error& error)
         {

@@ -153,28 +153,32 @@ bool resolved_root(const PressureSample& sample)
     return std::abs(sample.residual) <= 16 * epsilon * sample.pressure;
 }
 
+PressureSample sample_gas_pressure(const MixtureThermodynamics& gas, std::span<const double> fractions, double mass,
+    double temperature, double q, double carrier_pressure, double sigma, CapillaryPressurePoints::Entry* entry,
+    int* rounding)
+{
+    if (entry && (entry->pressure == 0 || entry->pressure == q))
+    {
+        // Fill once. The resolved node takes its own copy of the EOS point.
+        if (entry->pressure == 0)
+        {
+            entry->point = gas.evaluate(temperature, q, fractions);
+            entry->pressure = q;
+        }
+        return make_pressure_sample({}, mass, q, carrier_pressure, sigma, entry);
+    }
+    auto point = gas.evaluate(temperature, q, fractions);
+    observe_rounding(rounding);
+    return make_pressure_sample(std::move(point), mass, q, carrier_pressure, sigma);
+}
+
 PressureSample solve_pressure(const MixtureThermodynamics& gas, std::span<const double> fractions, double mass,
     double temperature, double carrier_pressure, double sigma, CaloricPressureInterval interval,
     std::optional<double> pressure_seed, CapillaryPressurePoints* cache = nullptr, int* rounding = nullptr)
 {
-    const auto evaluate_gas = [&](double q)
-    {
-        auto point = gas.evaluate(temperature, q, fractions);
-        observe_rounding(rounding);
-        return point;
-    };
     const auto evaluate = [&](double q, CapillaryPressurePoints::Entry* entry)
     {
-        if (!entry || (entry->pressure != 0 && entry->pressure != q))
-            return make_pressure_sample(evaluate_gas(q), mass, q, carrier_pressure, sigma);
-        // Fill once. Live bracket samples borrow the entry until the
-        // resolved node takes its own complete copy of the EOS point.
-        if (entry->pressure == 0)
-        {
-            entry->point = evaluate_gas(q);
-            entry->pressure = q;
-        }
-        return make_pressure_sample({}, mass, q, carrier_pressure, sigma, entry);
+        return sample_gas_pressure(gas, fractions, mass, temperature, q, carrier_pressure, sigma, entry, rounding);
     };
 
     std::optional<PressureSample> seed;
@@ -339,18 +343,17 @@ QbmmCapillaryNodeState solve_node(const MixtureThermodynamics& gas, std::span<co
     const auto interval = pressure_interval(gas, carrier_pressure_pa, branch);
     const auto tension = surface_tension.evaluate(temperature_K);
     observe_rounding(rounding);
-    if (tension.sigma_N_per_m == 0)
-    {
-        validate_zero_tension_pressure(carrier_pressure_pa, interval);
-        auto point = gas.evaluate(temperature_K, carrier_pressure_pa, mole_fractions);
-        observe_rounding(rounding);
-        auto sample = make_pressure_sample(std::move(point), mass_kg, carrier_pressure_pa, carrier_pressure_pa, 0);
-        return node_state(std::move(sample), mass_kg, count, carrier_pressure_pa, tension);
-    }
     // The tension callback has already run. Reuse only values evaluated in
     // round-to-nearest, with no further supplied callbacks in this pressure solve.
     if (cache && ((rounding && *rounding < 0) || std::fegetround() != FE_TONEAREST))
         cache = nullptr;
+    if (tension.sigma_N_per_m == 0)
+    {
+        validate_zero_tension_pressure(carrier_pressure_pa, interval);
+        auto sample = sample_gas_pressure(gas, mole_fractions, mass_kg, temperature_K, carrier_pressure_pa,
+            carrier_pressure_pa, 0., cache ? &cache->lower : nullptr, cache ? nullptr : rounding);
+        return node_state(std::move(sample), mass_kg, count, carrier_pressure_pa, tension);
+    }
     auto sample = solve_pressure(gas, mole_fractions, mass_kg, temperature_K, carrier_pressure_pa,
         tension.sigma_N_per_m, interval, branch.pressure_seed_pa, cache, cache ? nullptr : rounding);
     return node_state(std::move(sample), mass_kg, count, carrier_pressure_pa, tension);
@@ -371,22 +374,16 @@ QbmmCapillaryNodeState solve_qbmm_capillary_node(const MixtureThermodynamics& ga
         basis, nullptr);
 }
 
-QbmmCapillaryNodeState qbmm_capillary_detail::solve_node_with_rounding_check(const MixtureThermodynamics& gas,
-    std::span<const double> mole_fractions, const SurfaceTensionLaw& surface_tension, double mass, double count,
-    double temperature, double carrier_pressure, const QbmmCapillaryBranchOptions& branch,
-    QbmmCapillaryEnergyBasis basis, int* rounding)
-{
-    return solve_node(gas, mole_fractions, surface_tension, mass, count, temperature, carrier_pressure, branch, basis,
-        nullptr, rounding);
-}
-
-qbmm_capillary_detail::CapillaryGasSamples::CapillaryGasSamples(
-    const MixtureThermodynamics& gas, std::span<const double> fractions, double temperature)
+qbmm_capillary_detail::CapillaryGasSamples::CapillaryGasSamples(const MixtureThermodynamics& gas,
+    std::span<const double> fractions, double temperature, bool reuse_pressure_points)
     : d_gas(gas), d_fractions(fractions), d_temperature(temperature)
 {
-    const auto builtin = gas.builtin_ideal_gas_identity();
-    if (builtin && !builtin->has_supplied_transport)
-        d_points.emplace();
+    if (reuse_pressure_points)
+    {
+        const auto builtin = gas.builtin_ideal_gas_identity();
+        if (builtin && !builtin->has_supplied_transport)
+            d_points.emplace();
+    }
 }
 
 QbmmCapillaryNodeState qbmm_capillary_detail::CapillaryGasSamples::solve(const SurfaceTensionLaw& surface_tension,

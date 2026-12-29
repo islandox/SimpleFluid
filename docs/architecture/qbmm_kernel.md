@@ -361,6 +361,11 @@ gas state, intrinsic enthalpies and tangents only for identical binary64
 mass. Each use validates the count and supplies its own multiplicity.
 A changed or unknown rounding mode disables reuse for the rest of that
 anchor. No table survives the stage or pressure probe.
+At a fixed temperature, built-in ideal gas without supplied transport
+can reuse EOS points at identical pressures across masses in one family
+sample or replay anchor. This includes the common carrier pressure at
+zero tension. Reuse requires round-to-nearest. Each mass still checks its
+own branch, geometry, and derivatives.
 The public thermal evaluator also reconstructs
 per-allocation diagnostics. See the [native receipt contract](low_mach_eqmom_integration.md#native-replay-ownership).
 
