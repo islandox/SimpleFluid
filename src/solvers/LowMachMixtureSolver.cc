@@ -198,10 +198,10 @@ void LowMachMixtureSolver::Implementation::publish_fields(
     mechanical_pressure.sync_ghosts();
     if (publish)
     {
-        published_rho.owned_data().update(1.0, rho.owned_data(), 0.0);
-        published_rho.sync_ghosts();
-        published_u.owned_data().update(1.0, u.owned_data(), 0.0);
-        published_u.sync_ghosts();
+        published_rho.owned_data().assign(rho.owned_data());
+        published_rho.overlap_data().assign(rho.overlap_data());
+        published_u.owned_data().assign(u.owned_data());
+        published_u.overlap_data().assign(u.overlap_data());
     }
 }
 
@@ -250,9 +250,7 @@ void LowMachMixtureSolver::Implementation::stage_publication_fields(
                 const double density = mass / mesh->cell_volume(cell);
                 check(std::isfinite(density) && density > 0, "Low-Mach publication density is invalid.");
                 old_rho.set_owned_value(cell, density);
-                mu.set_owned_value(cell, density);
                 old_u.set_owned_value(cell, candidate.velocity);
-                pressure_gradient.set_owned_value(cell, candidate.velocity);
                 old_scalar.set_owned_value(cell, candidate.mechanical_pressure);
             }
             for (size_t f = 0; f < face_flux.size(); ++f)
@@ -262,11 +260,15 @@ void LowMachMixtureSolver::Implementation::stage_publication_fields(
             }
         });
     old_rho.sync_ghosts();
-    mu.sync_ghosts();
     old_u.sync_ghosts();
-    pressure_gradient.sync_ghosts();
     old_scalar.sync_ghosts();
     trial_flux.sync_ghosts();
+    // Stage independent copies for the public fields after the working
+    // fields have received their overlap values on the very same maps.
+    mu.owned_data().assign(old_rho.owned_data());
+    mu.overlap_data().assign(old_rho.overlap_data());
+    pressure_gradient.owned_data().assign(old_u.owned_data());
+    pressure_gradient.overlap_data().assign(old_u.overlap_data());
 }
 
 void LowMachMixtureSolver::Implementation::publish_staged_fields() noexcept

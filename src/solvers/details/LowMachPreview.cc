@@ -274,12 +274,16 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_stat
     if (physical_walls)
         wall_momentum.emplace(d->mesh, d->options.wall_momentum, ale, d->composite_skew);
     d->publish_fields(accepted, false, ale ? ale->old_cell_volumes() : std::span<const double>{});
-    d->old_rho.owned_data().update(1.0, d->rho.owned_data(), 0.0);
-    d->old_rho.sync_ghosts();
-    d->old_u.owned_data().update(1.0, d->u.owned_data(), 0.0);
-    d->old_u.sync_ghosts();
-    d->trial_flux.owned_data().update(1.0, d->flux.owned_data(), 0.0);
-    d->trial_flux.sync_ghosts();
+    // These workspaces use the same owned and overlap maps. The accepted
+    // flux and both freshly published cell fields are already synchronized.
+    d->old_rho.owned_data().assign(d->rho.owned_data());
+    d->old_rho.overlap_data().assign(d->rho.overlap_data());
+    d->old_u.owned_data().assign(d->u.owned_data());
+    d->old_u.overlap_data().assign(d->u.overlap_data());
+    d->trial_flux.owned_data().assign(d->flux.owned_data());
+    // ALE transport imports all faces after imposing the current boundary sweep.
+    if (!ale)
+        d->trial_flux.overlap_data().assign(d->flux.overlap_data());
 
     auto* heights = vented ? vented->heights : nullptr;
     const bool warm = heights && heights->latest &&

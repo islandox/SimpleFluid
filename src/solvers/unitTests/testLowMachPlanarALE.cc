@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <variant>
 
@@ -118,6 +119,36 @@ struct Fixture
         return result;
     }
 };
+// Import independent expectations from the accepted inventory and the
+// retained projection. Include ghost cells and non-owned faces on the cut.
+void expect_publication(const Fixture& fixture, const Flow::State& accepted, std::span<const double> flux)
+{
+    const auto& mesh = fixture.mesh;
+    Flow::Traits::scalar_cell_type density(mesh, "expected_density");
+    Flow::Traits::vector_cell_type velocity(mesh, "expected_velocity");
+    Flow::Traits::scalar_face_type rates(mesh, "expected_flux");
+    for (size_t c = 0; c < accepted.cells.size(); ++c)
+    {
+        const auto& cell = accepted.cells[c];
+        const auto id = static_cast<LO>(c);
+        const double mass = cell.phases[0].moles[0] * .018 + cell.phases[1].moles[1] * .028;
+        density.set_owned_value(id, mass / mesh->cell_volume(id));
+        velocity.set_owned_value(id, cell.velocity);
+    }
+    for (size_t f = 0; f < flux.size(); ++f)
+        rates.set_owned_value(static_cast<LO>(f), flux[f]);
+    density.sync_ghosts();
+    velocity.sync_ghosts();
+    rates.sync_ghosts();
+    for (size_t c = 0; c < mesh->num_local_cells(); ++c)
+    {
+        const auto id = static_cast<LO>(c);
+        EXPECT_DOUBLE_EQ(fixture.flow->density().local_value(id), density.local_value(id));
+        EXPECT_EQ(fixture.flow->velocity().local_value(id), velocity.local_value(id));
+    }
+    for (size_t f = 0; f < mesh->num_faces(); ++f)
+        EXPECT_EQ(fixture.flow->volume_flux().local_value(static_cast<LO>(f)), rates.local_value(static_cast<LO>(f)));
+}
 void expect_same(const Flow::State& a, const Flow::State& b, std::optional<double> pressure_roundoff = {})
 {
     EXPECT_EQ(a.revision, b.revision);
@@ -267,11 +298,16 @@ TEST(LowMachPlanarALETest, RetainedMovingTrialRestagesExactlyWithoutCallingSourc
         EXPECT_ANY_THROW((void) f.flow->preview_ale_with_sources(.001, motion, 1.00002, f.provider(true)));
         expect_same(f.flow->state(), accepted);
         EXPECT_EQ(f.volumes(), old_v);
+        const std::vector<double> stationary(f.mesh->num_owned_faces());
+        expect_publication(f, accepted, stationary);
         const int eos = *f.eos_calls, source = *f.source_calls;
         EXPECT_NO_THROW(f.flow->commit_ale(trial, motion));
         EXPECT_EQ(*f.eos_calls, eos);
         EXPECT_EQ(*f.source_calls, source);
         expect_same(f.flow->state(), trial.state());
+        expect_publication(f, trial.state(), trial.owned_volume_flux());
+        EXPECT_ANY_THROW((void) f.flow->preview_ale_with_sources(.001, motion, 1.00002, f.provider(true)));
+        expect_publication(f, trial.state(), trial.owned_volume_flux());
         EXPECT_FALSE(motion.has_active_trial());
         double count = 0;
         for (const auto& cell : f.flow->state().cells)
