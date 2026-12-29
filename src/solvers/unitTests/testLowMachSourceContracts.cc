@@ -10,11 +10,13 @@
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 
 namespace
@@ -502,13 +504,14 @@ TEST(LowMachSourceContractsTest, DivergentProviderMetadataRejectsBeforeCallbackO
     const auto comm = fixture.mesh->owned_cell_map()->getComm();
     const auto retained = fixture.flow->preview(.01);
     int evaluations = 0;
-    for (int scenario = 0; scenario < 5; ++scenario)
+    for (int scenario = 0; scenario < 9; ++scenario)
     {
         const bool divergent = comm->getRank() == comm->getSize() - 1;
         std::string identity = "uniform-provider-A";
         std::uint64_t revision = 1, fingerprint = fixture.schema->fingerprint();
         double tolerance = 0;
         int limit = 0;
+        std::optional<Flow::Vector> acceleration;
         if (comm->getSize() == 1)
             revision = 0;
         else
@@ -523,6 +526,14 @@ TEST(LowMachSourceContractsTest, DivergentProviderMetadataRejectsBeforeCallbackO
                 limit = 2;
             if (scenario == 4 && divergent)
                 fingerprint ^= 1;
+            if (scenario == 5)
+                revision = (std::uint64_t{1} << 62) + divergent;
+            if (scenario == 6 && divergent)
+                identity.push_back('A');
+            if (scenario == 7 && divergent)
+                acceleration = Flow::Vector{};
+            if (scenario == 8)
+                acceleration = Flow::Vector{0., 0., divergent ? std::nextafter(-1., 0.) : -1.};
         }
         const auto provider =
             std::make_shared<const Flow::SourceStageProvider>(Flow::SourceStageProvider{identity, revision, fingerprint,
@@ -531,7 +542,7 @@ TEST(LowMachSourceContractsTest, DivergentProviderMetadataRejectsBeforeCallbackO
                     ++evaluations;
                     return Flow::SourceStageResult{};
                 },
-                tolerance, limit});
+                tolerance, limit, acceleration});
         EXPECT_THROW((void) fixture.flow->preview_with_sources(.01, provider), std::exception);
         EXPECT_EQ(evaluations, 0);
     }
@@ -743,8 +754,8 @@ TEST(LowMachSourceContractsTest, EOSTangentProjectionMatchesIndependentTwoCellHe
     LinearSolverOptions linear;
     linear.preconditioner = LinearPreconditioner::None;
     linear.tolerance = 1e-12;
-    const auto result = driver.project(equation, {rho, dt, target, predictor}, Pressure::ClosedWithEos{chi},
-        {corrected, pressure, velocity}, linear);
+    const auto result = driver.project(
+        equation, {rho, dt, target, predictor}, Pressure::ClosedWithEos{chi}, {corrected, pressure, velocity}, linear);
     EXPECT_NEAR(result.thermodynamic_pressure_increment, expected_gauge, 1e-12);
     EXPECT_LE(result.maximum_linearized_continuity_residual, 1e-12);
     EXPECT_GT(result.maximum_continuity_residual, .01); // Intermediate Newton step is not a physical acceptance.
@@ -797,8 +808,8 @@ TEST(LowMachSourceContractsTest, ZeroEOSSusceptibilityRecoversTheOriginalConserv
     linear.tolerance = 1e-12;
     const auto original =
         driver.project(equation, {rho, 1e-4, zero, predictor}, Pressure::Closed{}, {old_flux, old_p, old_u}, linear);
-    const auto limiting = driver.project(equation, {rho, 1e-4, zero, predictor}, Pressure::ClosedWithEos{zero},
-        {new_flux, new_p, new_u}, linear);
+    const auto limiting = driver.project(
+        equation, {rho, 1e-4, zero, predictor}, Pressure::ClosedWithEos{zero}, {new_flux, new_p, new_u}, linear);
     EXPECT_DOUBLE_EQ(limiting.thermodynamic_pressure_increment, 0);
     EXPECT_LE(original.maximum_continuity_residual, 1e-10);
     EXPECT_LE(limiting.maximum_continuity_residual, 1e-10);

@@ -4,6 +4,7 @@
 #include "solvers/details/LowMachPreview.hh"
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
+#include "equations/details/LinearSolverOptionAgreement.hh"
 #include "solvers/details/LowMachConservation.hh"
 #include "solvers/details/LowMachEqmomNativeThermal.hh"
 #include "solvers/details/LowMachHeightTiming.hh"
@@ -17,6 +18,7 @@
 #include "utils/details/FloatingPointMode.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
+#include <array>
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
@@ -213,35 +215,44 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_source_stage(
                 check(d->source_invocation != std::numeric_limits<std::uint64_t>::max(),
                     "Source invocation identity exhausted.");
             });
-        collective_detail::require_uniform_value(mesh, provider->identity.size(), "Source identity length");
-        collective_detail::require_uniform_value(mesh, provider->revision, "Source provider revision");
-        collective_detail::require_uniform_value(mesh, provider->schema_fingerprint, "Source provider schema");
-        collective_detail::require_uniform_value(mesh, provider->relative_tolerance, "Source provider relative gate");
-        collective_detail::require_uniform_value(
-            mesh, provider->maximum_evaluations, "Source provider evaluation limit");
-        collective_detail::require_uniform_value(
-            mesh, int(provider->body_acceleration.has_value()), "Source provider body-acceleration presence");
-        if (provider->body_acceleration)
-            for (size_t axis = 0; axis < 3; ++axis)
-                collective_detail::require_uniform_value(
-                    mesh, provider->body_acceleration->component(axis), "Source provider body acceleration");
+        // Keep identifiers in their native precision. The body force and
+        // relative gate have already passed the local finiteness checks.
+        const auto& comm = *mesh.owned_cell_map()->getComm();
+        const auto acceleration = provider->body_acceleration.value_or(Vector{});
+        const std::array<std::uint64_t, 6> metadata{provider->identity.size(), provider->revision,
+            provider->schema_fingerprint, static_cast<std::uint64_t>(provider->maximum_evaluations),
+            provider->body_acceleration.has_value(), d->source_invocation};
+        const std::array controls{provider->relative_tolerance, acceleration.x, acceleration.y, acceleration.z};
+        if (!collective_detail::uniform_controls(comm, metadata) ||
+            !collective_detail::uniform_controls(comm, controls))
+        {
+            // All ranks take this path together. Retain the field-specific diagnostics.
+            collective_detail::require_uniform_value(mesh, provider->identity.size(), "Source identity length");
+            collective_detail::require_uniform_value(mesh, provider->revision, "Source provider revision");
+            collective_detail::require_uniform_value(mesh, provider->schema_fingerprint, "Source provider schema");
+            collective_detail::require_uniform_value(
+                mesh, provider->relative_tolerance, "Source provider relative gate");
+            collective_detail::require_uniform_value(
+                mesh, provider->maximum_evaluations, "Source provider evaluation limit");
+            collective_detail::require_uniform_value(
+                mesh, int(provider->body_acceleration.has_value()), "Source provider body-acceleration presence");
+            if (provider->body_acceleration)
+                for (size_t axis = 0; axis < 3; ++axis)
+                    collective_detail::require_uniform_value(
+                        mesh, provider->body_acceleration->component(axis), "Source provider body acceleration");
+            collective_detail::require_uniform_value(mesh, d->source_invocation, "Source invocation generation");
+        }
         if (provider->relative_tolerance > 0)
             source_options->source_relative_tolerance = provider->relative_tolerance;
         if (provider->maximum_evaluations > 0)
             maximum_source_evaluations = std::min(maximum_source_evaluations, provider->maximum_evaluations);
-        collective_detail::require_uniform_value(mesh, d->source_invocation, "Source invocation generation");
-        std::string identity;
+        auto& identity = stage.provider_identity;
         collective_detail::collective_local_validation(
             mesh, "Source identity preparation", [&] { identity = provider->identity; });
-        Teuchos::broadcast(*mesh.owned_cell_map()->getComm(), 0, static_cast<int>(identity.size()), identity.data());
+        Teuchos::broadcast(comm, 0, static_cast<int>(identity.size()), identity.data());
         collective_detail::collective_local_validation(mesh, "Source identity text",
             [&] { check(identity == provider->identity, "Source provider identity differs across ranks."); });
-        collective_detail::collective_local_validation(mesh, "Source receipt metadata",
-            [&]
-            {
-                stage.provider_identity = provider->identity;
-                stage.provider_revision = provider->revision;
-            });
+        stage.provider_revision = provider->revision;
         // Receipt identity allocation is private. It NEVER changes the accepted
         // trial nonce, so previous same-generation Trials remain committable.
         stage.invocation = ++d->source_invocation;
