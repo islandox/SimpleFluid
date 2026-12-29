@@ -3,6 +3,7 @@
  */
 #include "MoM/EqmomJoinTransfers.hh"
 #include "MoM/EqmomThermalReplay.hh"
+#include "MoM/details/EqmomThermalClosures.hh"
 #include "equations/EqmomBubbleInteractions.hh"
 #include "solvers/LowMachEqmom.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
@@ -2273,6 +2274,43 @@ TEST_F(LowMachEqmomNativeLoop, TwoSectionalFamiliesRetainTheirOwnCaloricScales)
         relative(cell.phases[bubble_phase].internal_energy, count * mass * reference_energy);
         relative(cell.phases[carrier_phase].internal_energy, second_mass * reference_energy);
     }
+}
+
+TEST_F(LowMachEqmomNativeLoop, PreparedRuleRechecksAfterRoundingModeChanges)
+{
+    struct RestoreRounding
+    {
+        int saved = std::fegetround();
+        ~RestoreRounding() { std::fesetround(saved); }
+    } restore;
+    ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+    const auto catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
+        {1, "test gas", 1., {{"G", 1.}}, {SpeciesPhase::Dispersed}}});
+    const auto gas = make_ideal_gas_mixture(catalog, {{2., initial_temperature, 0.}}, bounds);
+    const EqmomPopulationSchema schema(catalog, catalog->fingerprint(), family_name, roles[bubble_phase], 1.,
+        {{1, 1.}}, {beta(), gamma()}, EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum);
+    const auto law = make_constant_surface_tension_law(0.);
+    constexpr double count = .25;
+    const std::array moles{.125};
+    const auto shape = eqmom_initialize_monodisperse(schema, count, moles);
+    const auto moments = eqmom_unpack_moments(schema, count, moles, shape);
+    auto rule = build_eqmom_quadrature(schema, moments, invert_eqmom_moments(schema, moments));
+    const EqmomFrozenThermalStock stock{count, moles, moments, rule};
+    ASSERT_FALSE(rule.points.empty());
+
+    ASSERT_EQ(std::fesetround(FE_UPWARD), 0);
+    const auto sample = [&]
+    {
+        return eqmom_thermal_detail::sample_eqmom_capillary_family(schema, stock, *gas, law,
+            initial_temperature, initial_pressure, {}, {}, QbmmCapillaryEnergyBasis::MechanicalGasInternalEnergy,
+            FE_TONEAREST);
+    };
+    const auto expected =
+        solve_eqmom_capillary_family(schema, count, moles, moments, rule, *gas, law, initial_temperature,
+            initial_pressure);
+    EXPECT_EQ(sample().total_volume_m3, expected.total_volume_m3);
+    rule.points.front().weight *= .5;
+    EXPECT_THROW((void) sample(), std::invalid_argument);
 }
 
 TEST_F(LowMachEqmomNativeLoop, FinalGasViscositySurvivesARestoredRoundingMode)

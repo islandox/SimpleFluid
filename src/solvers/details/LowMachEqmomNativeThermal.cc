@@ -49,7 +49,20 @@ EqmomCapillaryDomainPolicy thermal_domain(const Solver::Options& options, const 
     return law.identically_zero ? EqmomCapillaryDomainPolicy{true, true} : options.eqmom_model.capillary_domain;
 }
 
-SourceStock make_stock(const EqmomPopulationSchema& schema, const Solver::CellState& cell, std::size_t index)
+struct StockView
+{
+    const SourceStock* value = nullptr;
+    int canonical_rule_rounding = -1;
+};
+
+struct OwnedStock
+{
+    SourceStock value;
+    int canonical_rule_rounding;
+    [[nodiscard]] StockView view() const { return {&value, canonical_rule_rounding}; }
+};
+
+OwnedStock make_stock(const EqmomPopulationSchema& schema, const Solver::CellState& cell, std::size_t index)
 {
     check(cell.phase_numbers.at(index).has_value() && cell.eqmom_shape.at(index).has_value(),
         "Native EQMOM thermal recovery requires a count and compact shape for every bound phase.");
@@ -57,9 +70,10 @@ SourceStock make_stock(const EqmomPopulationSchema& schema, const Solver::CellSt
     SourceStock stock{{*cell.phase_numbers[index], *cell.eqmom_shape[index]}, phase.moles, {}, {}};
     stock.moments = eqmom_unpack_moments(schema, stock.population.number, stock.moles, stock.population.shape);
     (void) eqmom_transport_detail::certify_eqmom_mass(schema, stock.moles, stock.moments.moments);
+    const int rounding = std::fegetround();
     const auto inversion = invert_eqmom_moments(schema, stock.moments);
     stock.quadrature = build_eqmom_quadrature(schema, stock.moments, inversion);
-    return stock;
+    return {std::move(stock), rounding};
 }
 
 EqmomFrozenThermalStock frozen(const SourceStock& stock)
@@ -68,13 +82,13 @@ EqmomFrozenThermalStock frozen(const SourceStock& stock)
 }
 
 EqmomCapillaryFamilyState sample_family(const Solver::CellState& cell, const Solver::Options& options,
-    std::size_t index, const SourceStock& stock, double temperature, double pressure)
+    std::size_t index, StockView stock, double temperature, double pressure)
 {
     const auto& law = tension(options, index);
-    return solve_eqmom_capillary_family(*family(options, index), stock.population.number, stock.moles, stock.moments,
-        stock.quadrature, *cell.phases[index].thermodynamics, law, temperature, pressure,
+    return eqmom_thermal_detail::sample_eqmom_capillary_family(*family(options, index), frozen(*stock.value),
+        *cell.phases[index].thermodynamics, law, temperature, pressure,
         law.identically_zero ? QbmmCapillaryBranchOptions{} : options.eqmom_model.capillary_branch,
-        thermal_domain(options, law), options.qbmm_capillary_energy_basis);
+        thermal_domain(options, law), options.qbmm_capillary_energy_basis, stock.canonical_rule_rounding);
 }
 
 EqmomEquilibriumPhaseSample make_phase_sample(const EqmomCapillaryFamilyState& physical)
@@ -120,7 +134,7 @@ struct OtherPhases
     std::vector<EqmomEquilibriumPhaseClosure> closures;
 
     OtherPhases(const Solver::CellState& cell, const Solver::Options& options,
-        std::span<const SourceStock* const> stocks, std::size_t primary)
+        std::span<const StockView> stocks, std::size_t primary)
     {
         for (std::size_t a = 0; a < cell.phases.size(); ++a)
         {
@@ -130,11 +144,11 @@ struct OtherPhases
             indices.push_back(a);
             phases.push_back({phase.thermodynamics, phase.moles});
             auto& closure = closures.emplace_back();
-            if (const auto* stock = stocks[a])
+            if (const auto stock = stocks[a]; stock.value)
             {
                 closure.bounds = pressure_temperature_bounds(options, phase, a);
                 closure.evaluate = [&cell, &options, a, stock](double temperature, double pressure)
-                { return make_phase_sample(sample_family(cell, options, a, *stock, temperature, pressure)); };
+                { return make_phase_sample(sample_family(cell, options, a, stock, temperature, pressure)); };
             }
             else if (qbmm_detail::active_capillary_family(options, a))
             {
@@ -232,7 +246,7 @@ PhaseCaloricState sample_phase_caloric(const Solver::CellState& cell, const Solv
     if (const auto* schema = family(options, index))
     {
         const auto stock = make_stock(*schema, cell, index);
-        return phase_caloric(make_phase_sample(sample_family(cell, options, index, stock, temperature, pressure)),
+        return phase_caloric(make_phase_sample(sample_family(cell, options, index, stock.view(), temperature, pressure)),
             temperature, pressure);
     }
     auto data = qbmm_capillary_detail::phase_data(cell, options, index, pressure, {});
@@ -293,17 +307,17 @@ PhaseThermalRecovery recover_initial(
     const auto primary = static_cast<std::size_t>(
         std::ranges::find_if(options.eqmom_families, [](const auto& schema) { return bool(schema); }) -
         options.eqmom_families.begin());
-    std::vector<std::optional<SourceStock>> owned_stocks(cell.phases.size());
-    std::vector<const SourceStock*> stocks(cell.phases.size());
+    std::vector<std::optional<OwnedStock>> owned_stocks(cell.phases.size());
+    std::vector<StockView> stocks(cell.phases.size());
     NativeSum energy;
     for (std::size_t a = 0; a < cell.phases.size(); ++a)
     {
         energy += cell.phases[a].internal_energy;
         if (const auto* schema = family(options, a))
-            stocks[a] = &owned_stocks[a].emplace(make_stock(*schema, cell, a));
+            stocks[a] = owned_stocks[a].emplace(make_stock(*schema, cell, a)).view();
     }
     const OtherPhases others(cell, options, stocks, primary);
-    const auto& stock = *stocks[primary];
+    const auto& stock = *stocks[primary].value;
     const auto& gas = cell.phases[primary];
     const auto& law = tension(options, primary);
     EqmomCapillaryEquilibriumInput input{*family(options, primary), stock.population.number, stock.moles, stock.moments,
@@ -313,8 +327,8 @@ PhaseThermalRecovery recover_initial(
     input.domain = thermal_domain(options, law);
     input.basis = options.qbmm_capillary_energy_basis;
     input.temperature_seed_K = seed;
-    auto recovered =
-        eqmom_thermal_detail::solve_eqmom_capillary_equilibrium(input, gas.absolute_pressure, {others.closures, false});
+    auto recovered = eqmom_thermal_detail::solve_eqmom_capillary_equilibrium(
+        input, gas.absolute_pressure, {others.closures, false, stocks[primary].canonical_rule_rounding});
     auto endpoint = cell;
     apply_equilibrium(endpoint, result.volumes, others, primary, recovered, stock);
     result.phases = std::move(endpoint.phases);
@@ -331,10 +345,11 @@ std::vector<EqmomEquilibriumPhaseClosure> conditioned_phase_closures(
     for (std::size_t a = 0; a < cell.phases.size(); ++a)
         if (const auto* schema = family(options, a))
         {
-            auto stock = sources ? sources->cells[owned_cell][a]->predecessor : make_stock(*schema, cell, a);
+            auto stock = sources ? OwnedStock{sources->cells[owned_cell][a]->predecessor, -1}
+                                 : make_stock(*schema, cell, a);
             closures[a] = {pressure_temperature_bounds(options, cell.phases[a], a),
                 [&cell, &options, a, stock = std::move(stock)](double temperature, double pressure)
-                { return make_phase_sample(sample_family(cell, options, a, stock, temperature, pressure)); }};
+                { return make_phase_sample(sample_family(cell, options, a, stock.view(), temperature, pressure)); }};
         }
     return closures;
 }
@@ -356,8 +371,8 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
         result.gas_inventory.resize(count);
     int rounding = std::fegetround();
     // Each pressure probe owns source-free stocks and borrows the immutable receipt chain otherwise.
-    std::vector<std::optional<SourceStock>> owned_stocks(sources ? 0 : count);
-    std::vector<const SourceStock*> stocks(count);
+    std::vector<std::optional<OwnedStock>> owned_stocks(sources ? 0 : count);
+    std::vector<StockView> stocks(count);
     std::size_t last_primary = count;
     EqmomEquilibriumPhaseSample final_sample{};
     EqmomCapillaryFamilyState final_family;
@@ -374,9 +389,9 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
         {
             last_primary = a;
             if (sources)
-                stocks[a] = &sources->cells[owned_cell][a]->predecessor;
+                stocks[a] = {&sources->cells[owned_cell][a]->predecessor};
             else
-                stocks[a] = &owned_stocks[a].emplace(make_stock(*schema, cell, a));
+                stocks[a] = owned_stocks[a].emplace(make_stock(*schema, cell, a)).view();
         }
     }
 
@@ -386,7 +401,7 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
     auto seed = temperature_seed(cell);
     for (std::size_t a = 0; a < count; ++a)
     {
-        if (!stocks[a])
+        if (!stocks[a].value)
             continue;
         const auto* receipt = sources ? &*sources->cells[owned_cell][a] : nullptr;
         if (receipt)
@@ -402,7 +417,7 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
             if (sources->bulk_gas_phase)
                 apply_predecessor(*sources->bulk_gas_phase, receipt->bulk_gas_predecessor_moles);
         }
-        const auto& before = *stocks[a];
+        const auto& before = *stocks[a].value;
         const auto& after = receipt ? receipt->successor : before;
         const auto& phase = result.cell.phases[a];
         const auto& gas = *phase.thermodynamics;
@@ -440,8 +455,8 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
             receipt ? std::span(receipt->replay) : std::span<const std::shared_ptr<const EqmomSubstepReplayRecord>>{},
             conditioned_total_energy.value_or(energy.value()), work_volume.value(),
             [&](double, double) { return EqmomEnergySource{external_energy.value(), external_tangent.value(), 0}; }};
-        auto evaluated = eqmom_thermal_detail::evaluate_eqmom_thermal_replay(
-            config, input, pressure, {others.closures, seed, false}, a == last_primary ? &rounding : nullptr);
+        auto evaluated = eqmom_thermal_detail::evaluate_eqmom_thermal_replay(config, input, pressure,
+            {others.closures, seed, false, stocks[a].canonical_rule_rounding}, a == last_primary ? &rounding : nullptr);
         seed = evaluated.final.temperature_K;
         if (!temperature_resolution.empty())
         {
@@ -463,7 +478,7 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
         external_tangent += evaluated.external_energy_pressure_tangent;
         result.replay_external_energy[a] = evaluated.external_energy_J;
         apply_equilibrium(result.cell, result.volumes, others, a, evaluated.final, after);
-        stocks[a] = &after;
+        stocks[a].value = &after;
         // Only the last primary has been sampled at the final common temperature. An earlier provider can
         // change rounding and a later provider can restore it, so retain only a sample with stable arithmetic.
         if (a == last_primary && rounding >= 0)
@@ -484,16 +499,21 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
             temperature_resolution[a] = phase.temperature > 0 ? radius : 0.;
         qbmm_capillary_detail::observe_rounding(&rounding);
         const bool reuse = a == last_primary && rounding >= 0 &&
-                           (!sources || exact_final_stock(*family(options, a), result.cell, a, *stocks[a]));
+                           (!sources || exact_final_stock(*family(options, a), result.cell, a, *stocks[a].value));
         PhaseCaloricState physical;
-        if (capture_inventory && stocks[a])
+        if (capture_inventory && stocks[a].value)
         {
             // Reuse exactly the quadrature supplying the final caloric sample.
             // Earlier families must be sampled at the final shared temperature.
             const auto& schema = *family(options, a);
-            auto anchor = reuse ? std::move(final_family)
-                                : sample_family(result.cell, options, a, make_stock(schema, result.cell, a),
-                                      phase.temperature, phase.absolute_pressure);
+            EqmomCapillaryFamilyState anchor;
+            if (reuse)
+                anchor = std::move(final_family);
+            else
+            {
+                const auto stock = make_stock(schema, result.cell, a);
+                anchor = sample_family(result.cell, options, a, stock.view(), phase.temperature, phase.absolute_pressure);
+            }
             physical = phase_caloric(
                 reuse ? final_sample : make_phase_sample(anchor), phase.temperature, phase.absolute_pressure);
             const auto& law = tension(options, a);

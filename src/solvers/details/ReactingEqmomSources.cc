@@ -10,6 +10,7 @@
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "utils/Require.hh"
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <exception>
@@ -450,6 +451,7 @@ struct RateFamily
 {
     std::size_t phase;
     const SourceStock& predecessor;
+    int canonical_rule_rounding;
 };
 
 RateState prepare_rate_state(
@@ -482,18 +484,21 @@ RateState prepare_rate_state(
             flow.eqmom_surface_tension_laws[p] && !flow.eqmom_surface_tension_laws[p]->identically_zero)
         {
             const auto& family = *flow.eqmom_families[p];
-            const auto evaluate = [&](const SourceStock& frozen)
+            const auto evaluate = [&](const SourceStock& frozen, int canonical_rule_rounding)
             {
-                return solve_eqmom_capillary_family(family, frozen.population.number, frozen.moles, frozen.moments,
-                    frozen.quadrature, *phase.thermodynamics, *flow.eqmom_surface_tension_laws[p], phase.temperature,
-                    phase.absolute_pressure, flow.eqmom_model.capillary_branch, flow.eqmom_model.capillary_domain,
-                    flow.qbmm_capillary_energy_basis);
+                return eqmom_thermal_detail::sample_eqmom_capillary_family(family,
+                    {frozen.population.number, frozen.moles, frozen.moments, frozen.quadrature}, *phase.thermodynamics,
+                    *flow.eqmom_surface_tension_laws[p], phase.temperature, phase.absolute_pressure,
+                    flow.eqmom_model.capillary_branch, flow.eqmom_model.capillary_domain,
+                    flow.qbmm_capillary_energy_basis, canonical_rule_rounding);
             };
             // Reuse the provider's exact frozen quadrature for both the rate state and its point inputs.
             const bool selected = source && source->phase == p;
-            auto result = selected ? evaluate(source->predecessor)
+            const int rounding = std::fegetround();
+            auto result = selected ? evaluate(source->predecessor, source->canonical_rule_rounding)
                                    : evaluate(source_stock(
-                                         family, {*guess.phase_numbers.at(p), *guess.eqmom_shape.at(p)}, phase.moles));
+                                         family, {*guess.phase_numbers.at(p), *guess.eqmom_shape.at(p)}, phase.moles),
+                                         rounding);
             volumes[p] = result.total_volume_m3;
             phase.internal_energy = result.total_internal_energy_J;
             if (selected)
@@ -625,11 +630,12 @@ EqmomEventBatch prepare_family(const Solver::Options& flow, const ReactingMixtur
         raw_change += -before.moles[s];
         require(raw_change.value() == 0., "An upstream raw material stage changed a sectional EQMOM phase.");
     }
+    const int rule_rounding = std::fegetround();
     receipt.predecessor = source_stock(family, {*before.population_number, *before.eqmom_shape}, before.moles);
     receipt.dissolved_predecessor_moles = guess.phases[liquid].moles;
     if (const auto bulk = provider.bulk_gas_phase)
         receipt.bulk_gas_predecessor_moles = guess.phases[*bulk].moles;
-    rates = prepare_rate_state(flow, guess, RateFamily{p, receipt.predecessor});
+    rates = prepare_rate_state(flow, guess, RateFamily{p, receipt.predecessor, rule_rounding});
     auto events = provider.evaluate({family, p, cell, donor, receipt.predecessor.population,
         receipt.predecessor.quadrature, rates.volumes, guess.phases, snapshot.stage, snapshot.time_step,
         snapshot.accepted_time, rates.capillary ? &*rates.capillary : nullptr});

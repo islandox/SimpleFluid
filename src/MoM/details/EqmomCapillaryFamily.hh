@@ -8,7 +8,7 @@
 namespace SimpleFluid::Reacting::eqmom_thermal_detail
 {
 /** Construct a donor from the transport inversion of these exact native moments.
- * The inversion and its inputs must remain unchanged throughout the local temperature search.
+ * The input stocks and moments must remain unchanged throughout the local temperature search.
  * External frozen rules and replay records must use the public certification path.
  */
 class SIMPLEFLUID_SOLVERS_LOCAL PreparedEqmomCapillaryFamily
@@ -30,7 +30,6 @@ private:
     const EqmomQuadratureRule d_rule;
     const MixtureThermodynamics& d_gas;
     const int d_rounding_mode;
-    const EqmomFamilyInversion& d_inversion;
     const double d_total_mass;
     const std::vector<double> d_fractions;
 };

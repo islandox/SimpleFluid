@@ -486,6 +486,19 @@ TEST(EqmomCapillaryThermodynamicsTest, PhysicalSupportAdmissionUsesMoreThanFinit
                      QbmmCapillaryEnergyBasis::FullInterfacialEnergy),
         std::invalid_argument);
 }
+TEST(EqmomCapillaryThermodynamicsTest, PublicFrozenRuleRejectsAnAlteredWeight)
+{
+    Population population(8);
+    const auto gas = gas_eos(population, 0.);
+    const auto law = tension_law();
+    const auto original = population.solve(gas, law, reference_T, reference_p);
+    ASSERT_FALSE(population.rule.points.empty());
+    population.rule.points.front().weight *= .5;
+    EXPECT_THROW((void) population.solve(gas, law, reference_T, reference_p), std::invalid_argument);
+    const auto trial = population.trial(gas, law, original.total_internal_energy_J, original.total_volume_m3);
+    EXPECT_THROW((void) solve_eqmom_capillary_equilibrium(trial, reference_p), std::invalid_argument);
+}
+
 } // namespace family_reference
 } // namespace
 } // namespace SimpleFluid::Reacting
@@ -817,7 +830,8 @@ TEST(EqmomCapillaryThermodynamicsTest, SharedGasPressureSamplesPreserveDistinctN
                 EXPECT_EQ(std::fesetround(FE_TONEAREST), 0);
                 std::size_t calls = 0;
                 const SurfaceTensionLaw law("shared-pressure-samples", 1, bounds.minimum_temperature,
-                    bounds.maximum_temperature, sigma == 0, [&](double)
+                    bounds.maximum_temperature, sigma == 0,
+                    [&](double)
                     {
                         // The family and first node are sampled before the transition.
                         if (++calls == 3 && change_rounding)
@@ -1592,14 +1606,14 @@ TEST(EqmomThermalReplayTest, MappedCollisionReplayRetainsOverlapLabelsAcrossMany
     constexpr double third_lower = 42.875 * xscale;
     constexpr double shared_mass = 5.359375 * xscale;
     const auto catalog = Case{}.catalog;
-    const Case c(EqmomPopulationSchema{catalog, catalog->fingerprint(), "replay", GasRole{}, xscale, {{1, 1.}},
-                     {{xscale, 8. * xscale, EqmomKernelKind::Beta, 1, 4, 0, cube},
-                         {3.375 * xscale, third_lower, EqmomKernelKind::Beta, 1, 4, 1, cube},
-                         {third_lower, 125. * xscale, EqmomKernelKind::Beta, 1, 16, 2, cube},
-                         {125. * xscale, 512. * xscale, EqmomKernelKind::Beta, 1, 4, 3, cube}},
-                     EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired,
-                     {.inversion = EqmomInversionVersion::StrictCentered,
-                         .packing = EqmomPackingVersion::NativeCubicBeta1}},
+    const Case c(
+        EqmomPopulationSchema{catalog, catalog->fingerprint(), "replay", GasRole{}, xscale, {{1, 1.}},
+            {{xscale, 8. * xscale, EqmomKernelKind::Beta, 1, 4, 0, cube},
+                {3.375 * xscale, third_lower, EqmomKernelKind::Beta, 1, 4, 1, cube},
+                {third_lower, 125. * xscale, EqmomKernelKind::Beta, 1, 16, 2, cube},
+                {125. * xscale, 512. * xscale, EqmomKernelKind::Beta, 1, 4, 3, cube}},
+            EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired,
+            {.inversion = EqmomInversionVersion::StrictCentered, .packing = EqmomPackingVersion::NativeCubicBeta1}},
         make_constant_surface_tension_law(0., "common-pressure replay", 1, 270., 520.));
     using eqmom_coordinate_detail::EqmomSegmentCoordinate;
     EqmomExpandedMoments moments{std::vector<double>(c.schema.total_moment_width())};
@@ -1655,8 +1669,8 @@ TEST(EqmomThermalReplayTest, MappedCollisionReplayRetainsOverlapLabelsAcrossMany
     ASSERT_GT(mapped.size(), 64u);
 
     const auto& before = record.predecessor_moments;
-    const Plan plan{{stock.number, moles, before,
-                        build_eqmom_quadrature(c.schema, before, invert_eqmom_moments(c.schema, before))},
+    const Plan plan{
+        {stock.number, moles, before, build_eqmom_quadrature(c.schema, before, invert_eqmom_moments(c.schema, before))},
         {endpoint.population.number, dispersed(c, endpoint.species), endpoint.moments, endpoint.quadrature},
         advance.replay};
     const auto expected = evaluate(c, plan, p0, 0., 0., 0.);

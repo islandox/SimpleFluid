@@ -26,6 +26,7 @@ struct EquilibriumControls
 {
     std::span<const EqmomEquilibriumPhaseClosure> other_phase_closures = {}; ///< Empty evaluator uses the phase EOS.
     bool include_pressure_work = true;
+    int canonical_rule_rounding = -1; ///< Set only for an internally constructed canonical rule.
 };
 
 struct ReplayControls
@@ -33,6 +34,7 @@ struct ReplayControls
     std::span<const EqmomEquilibriumPhaseClosure> other_phase_closures = {};
     std::optional<double> temperature_seed_K = {};
     bool retain_diagnostics = true;
+    int canonical_successor_rounding = -1;
 };
 
 class FilmArchive;
@@ -45,6 +47,12 @@ struct ReplayWindow
 /// Freeze validated native stages before retaining a multi-cell source wave.
 SIMPLEFLUID_SOLVERS_LOCAL void compact_native_replay(
     const EqmomPopulationSchema& schema, std::shared_ptr<const EqmomSubstepReplayRecord>& record, ReplayWindow& window);
+
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomCapillaryFamilyState sample_eqmom_capillary_family(
+    const EqmomPopulationSchema& schema, const EqmomFrozenThermalStock& stock, const MixtureThermodynamics& gas,
+    const SurfaceTensionLaw& surface_tension, double temperature_K, double carrier_pressure_pa,
+    QbmmCapillaryBranchOptions branch, EqmomCapillaryDomainPolicy domain, QbmmCapillaryEnergyBasis basis,
+    int canonical_rule_rounding);
 
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomCapillaryEquilibriumState solve_eqmom_capillary_equilibrium(
     const EqmomCapillaryEquilibriumInput& input, double carrier_pressure_pa, EquilibriumControls controls,

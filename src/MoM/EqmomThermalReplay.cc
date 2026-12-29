@@ -1588,7 +1588,7 @@ void update_stocks(std::vector<double>& family, std::vector<PhaseThermalState>& 
 EqmomCapillaryEquilibriumState equilibrium(const EqmomThermalReplayConfig& config, const EqmomCellThermalInput& input,
     const EqmomFrozenThermalStock& stock, std::span<const PhaseThermalState> phases, const ExternalEnergy& external,
     double pressure, std::optional<double> seed, std::span<const EqmomEquilibriumPhaseClosure> other_phase_closures,
-    int* rounding = nullptr)
+    int* rounding = nullptr, int canonical_rule_rounding = -1)
 {
     EqmomCapillaryEquilibriumInput trial{config.schema, stock.number, stock.species_moles, stock.moments, stock.rule,
         config.gas, config.surface_tension, phases, input.advected_energy_J, input.work_volume_m3};
@@ -1609,7 +1609,8 @@ EqmomCapillaryEquilibriumState equilibrium(const EqmomThermalReplayConfig& confi
     trial.basis = config.basis;
     trial.temperature_bracket_K = config.temperature_bracket_K;
     trial.temperature_seed_K = seed;
-    return eqmom_thermal_detail::solve_eqmom_capillary_equilibrium(trial, pressure, {other_phase_closures}, rounding);
+    return eqmom_thermal_detail::solve_eqmom_capillary_equilibrium(
+        trial, pressure, {other_phase_closures, true, canonical_rule_rounding}, rounding);
 }
 } // namespace
 
@@ -1882,7 +1883,7 @@ EqmomThermalReplayEvaluation eqmom_thermal_detail::evaluate_eqmom_thermal_replay
     match_stocks(
         input.successor.species_moles, family, "EQMOM replay species packets do not recover final native stock.");
     result.final = equilibrium(config, input, input.successor, phases, external, carrier_pressure_pa, seed,
-        controls.other_phase_closures, final_rounding);
+        controls.other_phase_closures, final_rounding, controls.canonical_successor_rounding);
     result.external_energy_J = external.value.value();
     result.external_energy_pressure_tangent = external.tangent.value();
     return result;
