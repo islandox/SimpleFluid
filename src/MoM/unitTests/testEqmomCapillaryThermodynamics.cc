@@ -24,6 +24,7 @@
 #include <memory>
 #include <numbers>
 #include <numeric>
+#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -1583,6 +1584,115 @@ TEST(EqmomThermalReplayTest, NativeBeta1RejectsChangedCurvatureAndGrossJoinRecei
         });
     reject([](auto& record) { record.crossings[0].left_incidence[0] *= 1.125; });
     reject([](auto& record) { record.crossings[0].forward_count *= 1.125; });
+}
+
+TEST(EqmomThermalReplayTest, MappedCollisionReplayRetainsOverlapLabelsAcrossManyMasses)
+{
+    constexpr auto cube = EqmomCoordinateKind::CubeRootPhysicalMass;
+    constexpr double third_lower = 42.875 * xscale;
+    constexpr double shared_mass = 5.359375 * xscale;
+    const auto catalog = Case{}.catalog;
+    const Case c(EqmomPopulationSchema{catalog, catalog->fingerprint(), "replay", GasRole{}, xscale, {{1, 1.}},
+                     {{xscale, 8. * xscale, EqmomKernelKind::Beta, 1, 4, 0, cube},
+                         {3.375 * xscale, third_lower, EqmomKernelKind::Beta, 1, 4, 1, cube},
+                         {third_lower, 125. * xscale, EqmomKernelKind::Beta, 1, 16, 2, cube},
+                         {125. * xscale, 512. * xscale, EqmomKernelKind::Beta, 1, 4, 3, cube}},
+                     EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired,
+                     {.inversion = EqmomInversionVersion::StrictCentered,
+                         .packing = EqmomPackingVersion::NativeCubicBeta1}},
+        make_constant_surface_tension_law(0., "common-pressure replay", 1, 270., 520.));
+    using eqmom_coordinate_detail::EqmomSegmentCoordinate;
+    EqmomExpandedMoments moments{std::vector<double>(c.schema.total_moment_width())};
+    Sum gas_mass;
+    for (std::size_t r = 0; r < 2; ++r)
+    {
+        const EqmomSegmentCoordinate coordinate{c.schema, r};
+        const auto packet = coordinate.native_packet(coordinate.physical_mass_kg_to_local(shared_mass), 1.);
+        const auto block = moments.segment(c.schema, r);
+        std::ranges::copy(std::span{packet}.first(block.size()), block.begin());
+        gas_mass += shared_mass;
+    }
+    // A Beta(2, 2) kernel in the third section yields many distinct
+    // products. Its normalized curvature is (10.5 * .3 + 1.5 * .2) / 12.
+    const std::array interior{4., 2., 4. * (10.5 * .3 + 1.5 * .2) / 12.};
+    std::ranges::copy(interior, moments.segment(c.schema, 2).begin());
+    gas_mass += EqmomSegmentCoordinate{c.schema, 2}.native_segment_mass_kg(interior);
+
+    const std::vector moles{gas_mass.value() / molecular_weight};
+    CellSpeciesState species(*catalog);
+    species.dispersedPopulations.push_back({c.schema.population(), moles});
+    const EqmomPopulationState stock{6., eqmom_pack_moments(c.schema, 6., moles, moments)};
+    EqmomEventBatch events;
+    events.family_fingerprint = c.schema.fingerprint();
+    events.duration_s = .125;
+    events.collision_measure = EqmomCollisionMeasure::Secondary;
+    events.coalescence.constant = .03125;
+    const auto advance = advance_eqmom_population(c.schema, species, stock, events);
+    ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
+    ASSERT_EQ(advance.replay.size(), 1u);
+    const auto& record = *advance.replay.front();
+    const auto& endpoint = *advance.endpoint;
+    EXPECT_EQ(dispersed(c, endpoint.species), moles);
+
+    using enum EqmomAllocationKind;
+    const auto equal_mass_pair = [](const EqmomFrozenAllocationReceipt& a)
+    {
+        return a.kind == Coalescence && a.donor_segment == 0 && a.second_donor_segment == 1 &&
+               a.donor_mass_kg == a.second_donor_mass_kg;
+    };
+    ASSERT_TRUE(std::ranges::any_of(record.allocations, equal_mass_pair));
+    std::set<std::pair<std::size_t, double>> mapped;
+    for (const auto& a : record.allocations)
+    {
+        if (a.kind == Coalescence)
+        {
+            mapped.emplace(*a.donor_segment, a.donor_mass_kg);
+            mapped.emplace(*a.second_donor_segment, a.second_donor_mass_kg);
+        }
+        else if (a.kind == ProductDestination)
+            mapped.emplace(*a.second_donor_segment, a.product_mass_kg);
+    }
+    ASSERT_GT(mapped.size(), 64u);
+
+    const auto& before = record.predecessor_moments;
+    const Plan plan{{stock.number, moles, before,
+                        build_eqmom_quadrature(c.schema, before, invert_eqmom_moments(c.schema, before))},
+        {endpoint.population.number, dispersed(c, endpoint.species), endpoint.moments, endpoint.quadrature},
+        advance.replay};
+    const auto expected = evaluate(c, plan, p0, 0., 0., 0.);
+    auto repeated = std::make_shared<EqmomSubstepReplayRecord>(record);
+    repeated->allocations.clear();
+    // Visit more masses than the cache can hold twice. Halving each event and
+    // destination preserves the original chronological stock and moment ledgers.
+    for (unsigned pass = 0; pass < 2; ++pass)
+        for (auto a : record.allocations)
+        {
+            a.count *= .5;
+            repeated->allocations.push_back(std::move(a));
+        }
+    auto replay_plan = plan;
+    replay_plan.substeps.front() = repeated;
+    const auto actual = evaluate(c, replay_plan, p0, 0., 0., 0.);
+    EXPECT_EQ(actual.final.total_volume_m3, expected.final.total_volume_m3);
+    EXPECT_EQ(actual.final.total_internal_energy_J, expected.final.total_internal_energy_J);
+
+    auto tampered = std::make_shared<EqmomSubstepReplayRecord>(*repeated);
+    const auto second_pass = std::span{tampered->allocations}.last(record.allocations.size());
+    const auto invalid = std::ranges::find_if(second_pass, equal_mass_pair);
+    ASSERT_NE(invalid, second_pass.end());
+    // Both sections admit the physical mass. Only the mapped ledger rejects the
+    // substituted label because the recorded moment debit belongs to the other section.
+    invalid->second_donor_segment = invalid->donor_segment;
+    replay_plan.substeps.front() = tampered;
+    try
+    {
+        (void) evaluate(c, replay_plan, p0, 0., 0., 0.);
+        ADD_FAILURE() << "An invalid donor label was admitted";
+    }
+    catch (const std::invalid_argument& error)
+    {
+        EXPECT_NE(std::string_view(error.what()).find("signed local moment ledger"), std::string_view::npos);
+    }
 }
 
 TEST(EqmomThermalReplayTest, WindowCohortsAtPressure)

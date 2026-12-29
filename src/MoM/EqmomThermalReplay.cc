@@ -1378,12 +1378,38 @@ void validate_mapped_allocations(const EqmomPopulationSchema& schema, const Eqmo
 {
     using enum EqmomAllocationKind;
     std::vector<Sum> delta(schema.total_moment_width()), magnitudes(delta.size());
+    std::optional<eqmom_source_detail::EqmomOverlap> routing;
+    if (schema.has_overlap())
+        routing.emplace(schema);
+    struct CoordinateEntry
+    {
+        std::uint64_t mass_bits = 0;
+        std::size_t segment = std::numeric_limits<std::size_t>::max();
+        double local = 0.;
+    };
+    std::optional<std::array<CoordinateEntry, 64>> coordinates;
+    if (record.coalescence_count > 0. || record.breakup_count > 0.)
+        coordinates.emplace();
+    const auto local_coordinate = [&](const EqmomSegmentCoordinate& coordinate, std::size_t segment, double kg)
+    {
+        if (!coordinates || !coordinate.cubic())
+            return coordinate.physical_mass_kg_to_local(kg);
+        // A collision donor occurs once per active partner. This validation invokes
+        // no providers, so the same exact mass and segment reuse the certified mapping.
+        const auto bits = std::bit_cast<std::uint64_t>(kg);
+        auto hash = (bits ^ (bits >> 33)) * 0xff51afd7ed558ccdULL;
+        hash ^= hash >> 33;
+        auto& entry = (*coordinates)[(hash ^ segment) % coordinates->size()];
+        if (entry.mass_bits != bits || entry.segment != segment)
+            entry = {bits, segment, coordinate.physical_mass_kg_to_local(kg)};
+        return entry.local;
+    };
     const auto apply = [&](std::optional<std::size_t> owner, double kg, double count)
     {
         if (owner)
         {
-            const auto coordinate = EqmomSegmentCoordinate{schema, *owner};
-            const double x = coordinate.physical_mass_kg_to_local(kg);
+            const auto coordinate = routing ? routing->coordinate(*owner) : EqmomSegmentCoordinate{schema, *owner};
+            const double x = local_coordinate(coordinate, *owner, kg);
             if (coordinate.cubic_beta1())
             {
                 const auto packet = coordinate.native_packet(x, count);
@@ -1408,14 +1434,13 @@ void validate_mapped_allocations(const EqmomPopulationSchema& schema, const Eqmo
             }
         }
     };
-    if (schema.has_overlap())
+    if (routing)
     {
-        eqmom_source_detail::EqmomOverlap routing(schema);
         if (record.dissolved_film && !record.dissolved_film->retention.empty())
         {
             require(record.dissolved_film->retention.size() == schema.segments().size(),
                 "Invalid EQMOM frozen film retention layout.");
-            routing.retention = record.dissolved_film->retention;
+            routing->retention = record.dissolved_film->retention;
         }
         using FilmBranch = std::tuple<std::size_t, std::optional<std::size_t>, double, double, double>;
         std::vector<FilmBranch> expected_film, recorded_film;
@@ -1451,7 +1476,7 @@ void validate_mapped_allocations(const EqmomPopulationSchema& schema, const Eqmo
                         break;
                     }
                     apply(donor, a.donor_mass_kg, -a.count);
-                    const auto route = routing.route(donor, a.donor_mass_kg, a.product_mass_kg, a.count);
+                    const auto route = routing->route(donor, a.donor_mass_kg, a.product_mass_kg, a.count);
                     if (route.outlet == eqmom_source_detail::OverlapOutlet::None)
                     {
                         route.for_each([&](std::size_t final, double count)
