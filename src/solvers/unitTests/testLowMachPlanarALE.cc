@@ -356,6 +356,7 @@ TEST(LowMachPlanarALETest, CompositeRestagesSweepsAndRestoresAcceptedMotionHisto
     const auto reference = f.volumes();
     const auto signature = geometry->configuration_signature();
     constexpr double dt = .001, first = 1.00001;
+    const auto fixed = f.flow->preview(dt);
     const auto retained = f.flow->preview_ale_with_sources(dt, motion, first, f.provider());
     EXPECT_EQ(f.mesh->geometry_epoch(), epoch);
     EXPECT_EQ(f.volumes(), reference);
@@ -367,6 +368,10 @@ TEST(LowMachPlanarALETest, CompositeRestagesSweepsAndRestoresAcceptedMotionHisto
         EXPECT_EQ(transported.new_control_volumes[c], .5 * first);
     }
     EXPECT_ANY_THROW((void) f.flow->preview_ale_with_sources(dt, motion, .99999, f.provider(true)));
+    // A fixed preview uses the restored geometry without another moving refresh.
+    const auto replay = f.flow->preview(dt);
+    expect_same(replay.state(), fixed.state());
+    EXPECT_TRUE(std::ranges::equal(replay.owned_volume_flux(), fixed.owned_volume_flux()));
     // A read lease on just one rank must also prevent a retained commit and leave it reusable.
     if (comm->getRank() == 0)
     {

@@ -4,6 +4,7 @@
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
 #include "geometry/GeometryEpoch.hh"
+#include "parallel/CollectiveAgreement.hh"
 #include "solvers/details/LowMachEqmomNative.hh"
 #include "solvers/details/LowMachHeightTiming.hh"
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
@@ -12,13 +13,16 @@
 #include "solvers/details/LowMachTurbulence.hh"
 #include "solvers/details/LowMachVentedSurface.hh"
 #include "solvers/details/LowMachViscousMomentum.hh"
+#include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <exception>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -220,6 +224,14 @@ std::optional<LowMachMixtureSolver::Trial> LowMachMixtureSolver::preview_planar_
             certificate->time_step = dt;
         });
     auto accepted_frame = capture_planar_motion_frame(motion, force.has_value() || vented);
+    if (accepted_frame.preserve)
+    {
+        // Keep the accepted metrics and gradient rows through this
+        // synchronous preview. Commit and restart rebuild their geometry.
+        accepted_frame.transport_geometry = d->momentum_driver.d_geometry.shared_geometry();
+        accepted_frame.layout = mesh.topology().layout_generation();
+        accepted_frame.composite_skew = d->composite_skew;
+    }
     std::optional<Trial> result;
     try
     {
@@ -237,7 +249,7 @@ std::optional<LowMachMixtureSolver::Trial> LowMachMixtureSolver::preview_planar_
                 certificate->swept_flux.assign(ale.face_mesh_fluxes().begin(), ale.face_mesh_fluxes().end());
                 certificate->new_geometry_epoch = ale.new_geometry_epoch();
             });
-        d->refresh_numeric_geometry();
+        d->refresh_numeric_geometry(accepted_frame.preserve);
         if (vented && std::holds_alternative<Mesh::MultiRegionPtr>(mesh.variant()))
             vented_detail::validate_boundary(mesh, d->options, *vented, axis, force);
         const qbmm_linear_detail::PlanarTransportGeometry geometry{ale, old_faces, old_cell_centers};
@@ -420,8 +432,45 @@ void LowMachMixtureSolver::rollback_planar_geometry(PlanarMotion& motion, Planar
         motion.d_diagnostics = accepted_frame.diagnostics;
     }
     // A failed refresh can leave some trial caches rebuilt before it updates d->epoch.
-    if (active || d->epoch != mesh_geometry_epoch(*d->mesh))
+    const auto& mesh = *d->mesh;
+    const auto& saved = accepted_frame.transport_geometry;
+    // Prepare a local copy without publishing it. All ranks agree on
+    // failures and whether either cache must be rebuilt in the same vote.
+    auto transport = d->momentum_driver.d_geometry;
+    std::array<int, 3> local{}, global{};
+    const auto error = SimpleFluid::detail::capture_local_failure(
+        [&]
+        {
+            const auto epoch = mesh_geometry_epoch(mesh);
+            local[0] = active || d->epoch != epoch || d->trial_pressure.has_value();
+            local[1] = !saved || !d->pressure || saved->mesh != &mesh || saved->epoch != epoch ||
+                       saved->identity != mesh.geometry_identity() ||
+                       accepted_frame.layout != mesh.topology().layout_generation();
+            if (!local[1])
+            {
+                d->pressure->gradient_cache().require_mesh(mesh);
+                transport.refresh(saved);
+            }
+        });
+    local[2] = bool(error);
+    Teuchos::reduceAll(
+        *mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, int(local.size()), local.data(), global.data());
+    if (global[2])
+        SimpleFluid::detail::throw_collective_failure(
+            error, [] { return std::runtime_error("Planar rollback geometry failed on another rank."); });
+    if (!global[0])
+        return;
+    if (global[1])
+    {
         d->refresh_numeric_geometry();
+        return;
+    }
+    d->trial_pressure.reset();
+    d->momentum_driver.d_geometry = std::move(transport);
+    d->momentum_driver.d_solver.notify_operator_values_changed();
+    d->pressure_driver.invalidate_numeric_setup();
+    d->composite_skew = accepted_frame.composite_skew;
+    d->epoch = saved->epoch;
 }
 
 void LowMachMixtureSolver::restore(const Checkpoint& saved, PlanarMotion& motion, const ControllerLease* controller)

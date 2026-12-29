@@ -1,12 +1,12 @@
 /** @file LowMachMixtureSolver.cc
  * @brief Native mixture configuration lifetime, initialization, checkpoints and accepted publication.
  */
-#include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include "FVM/CellOperators.hh"
 #include "equations/CollectiveValidation.hh"
 #include "solvers/CarrierTransportPlan.hh"
 #include "solvers/details/LowMachEqmomNative.hh"
 #include "solvers/details/LowMachEqmomNativeThermal.hh"
+#include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include "solvers/details/LowMachQbmmCapillaryRecovery.hh"
 #include "solvers/details/LowMachQbmmControllerRestart.hh"
 #include "solvers/details/LowMachQbmmExplicitTransport.hh"
@@ -165,19 +165,28 @@ double LowMachMixtureSolver::Implementation::maximum(double local) const
     return global;
 }
 
-void LowMachMixtureSolver::Implementation::refresh_numeric_geometry()
+void LowMachMixtureSolver::Implementation::refresh_numeric_geometry(bool temporary)
 {
-    composite_skew = validate_composite_frame();
-    // Carrier assembly borrows the momentum geometry. Predictor and wall
-    // gradients use the same current stencil as pressure recovery.
-    momentum_driver.refresh_geometry();
-    // Inline storage removes a rank-local outer allocation before the pressure
-    // constructor enters its field/cache communication.
-    pressure.emplace(mesh);
-    // Planar motion preserves maps and canonical face indices. Reuse the
-    // pressure graph and workspaces with a fresh numeric setup.
+    const bool skew = validate_composite_frame();
+    std::uint64_t current_epoch = 0;
+    // Finish all local metric and gradient construction before any rank
+    // continues the preview or rolls the motion back.
+    collective_detail::collective_local_validation(*mesh, "Low-Mach operator geometry",
+        [&]
+        {
+            current_epoch = mesh_geometry_epoch(*mesh);
+            momentum_driver.refresh_geometry();
+            if (temporary)
+                trial_pressure.emplace(mesh);
+            else
+            {
+                trial_pressure.reset();
+                pressure.emplace(mesh);
+            }
+        });
     pressure_driver.invalidate_numeric_setup();
-    epoch = mesh_geometry_epoch(*mesh);
+    composite_skew = skew;
+    epoch = current_epoch;
 }
 
 void LowMachMixtureSolver::Implementation::publish_fields(

@@ -35,10 +35,13 @@ solve has succeeded.
 The momentum driver owns the transport geometry used by both scalar
 and grouped carrier assembly. The pressure equation owns the gradient
 stencil used for pressure recovery, the predictor and viscous traction.
-Each operation borrows the current cache on the same mesh. A geometry
-change or rollback refreshes the momentum geometry and reconstructs
-the pressure equation before the next solve. A trial retains no cache
-reference. The pressure driver persists across these changes because
+Each operation borrows the current cache on the same mesh. An
+epoch-preserving planar preview keeps the accepted transport metrics
+and pressure equation while it builds separate trial geometry. After
+rollback every rank must agree on the original mesh identity, layout
+and epoch before the solver can restore those validated operators.
+Other geometry changes rebuild the numeric geometry. No cache reference
+escapes into a retained trial. The pressure driver persists across these changes because
 planar motion preserves maps and face indexing. It invalidates the
 numerical preconditioner on refresh. The next projection rebuilds the
 mobility coefficients and numerical solver factors while reusing

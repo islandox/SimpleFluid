@@ -621,10 +621,10 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_pressure_grad
     else if (body_forced)
         d->balanced_pressure_gradient(*force, reconstruct_residual);
     else if (d->composite_skew)
-        FVM::cell_gradient(d->mechanical_pressure, d->pressure_gradient, d->pressure->gradient_cache());
+        FVM::cell_gradient(d->mechanical_pressure, d->pressure_gradient, d->frame_pressure().gradient_cache());
     else
         FVM::cell_gradient(d->mechanical_pressure, BoundaryConditionMap{}, d->pressure_gradient,
-            d->pressure->gradient_cache(), FVM::CellGradientScheme::LeastSquares);
+            d->frame_pressure().gradient_cache(), FVM::CellGradientScheme::LeastSquares);
     d->pressure_gradient.sync_ghosts();
 }
 
@@ -704,7 +704,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::solve_momentum(Moment
     const auto* wall_molecular_mu =
         wall_momentum && d->turbulence ? d->turbulence->resolved_wall_molecular_viscosity() : nullptr;
     if (wall_momentum)
-        wall_momentum->prepare_explicit_traction(d->u, d->mu, d->pressure->gradient_cache(), wall_molecular_mu);
+        wall_momentum->prepare_explicit_traction(d->u, d->mu, d->frame_pressure().gradient_cache(), wall_molecular_mu);
     struct
     {
         const MomentumState& momentum;

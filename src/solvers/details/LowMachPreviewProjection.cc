@@ -292,10 +292,10 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
         std::min(d->options.volume_relative_tolerance, d->options.conservation_relative_tolerance);
     const auto* wall_molecular_mu =
         wall_momentum && d->turbulence ? d->turbulence->resolved_wall_molecular_viscosity() : nullptr;
-    const double viscous_error = wall_momentum
-                                     ? wall_momentum->convergence_error(d->u, d->mu, d->rho,
-                                           d->pressure->gradient_cache(), dt, viscous_tolerance, wall_molecular_mu)
-                                     : 0.;
+    const double viscous_error =
+        wall_momentum ? wall_momentum->convergence_error(d->u, d->mu, d->rho, d->frame_pressure().gradient_cache(), dt,
+                            viscous_tolerance, wall_molecular_mu)
+                      : 0.;
     const bool viscous_convergence = viscous_error <= viscous_tolerance;
     const bool material_convergence =
         physical_convergence && result.maximum_event_residual <= 1 && result.maximum_fourier_residual.value_or(0.) <= 1;

@@ -150,6 +150,9 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::PlanarMotionFrame
     bool preserve = false;
     std::vector<double> old_volumes, new_volumes, swept_rates;
     MeshMotionDiagnostics diagnostics;
+    FVM::TransportGeometryCache<Mesh>::shared_geometry_type transport_geometry;
+    std::uint64_t layout = 0;
+    bool composite_skew = false;
 };
 
 struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
@@ -224,7 +227,11 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     std::vector<CarrierAssembly> carrier_assemblies;
     VariableDensityMomentumEquation<Pack, Mesh> momentum;
     VariableDensityMomentumDriver<Pack, Mesh> momentum_driver;
-    std::optional<LowMachPressureEquation> pressure;
+    std::optional<LowMachPressureEquation> pressure, trial_pressure;
+    const LowMachPressureEquation& frame_pressure() const noexcept
+    {
+        return trial_pressure ? *trial_pressure : *pressure;
+    }
     LowMachPressureDriver pressure_driver;
     LowMachPressureDriver::Result project_pressure(const LowMachPressureEquation::Input& input,
         const LowMachPressureEquation::Mode& mode, const vented_detail::Boundary* vented);
@@ -240,7 +247,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     void agree_thermodynamic_providers() const;
     double sum(double local) const;
     double maximum(double local) const;
-    void refresh_numeric_geometry();
+    void refresh_numeric_geometry(bool temporary = false);
     void balanced_pressure_gradient(const Vector& acceleration, bool reconstruct_residual);
     void publish_fields(const State& state, bool publish = false, std::span<const double> control_volumes = {});
     void publish_fixed(State&& state, Diagnostics&& statistics, std::span<const double> face_flux,

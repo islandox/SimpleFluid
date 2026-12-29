@@ -420,8 +420,8 @@ LowMachPressureDriver::Result LowMachMixtureSolver::Implementation::project_pres
     if (step)
         step->invalidate_sensitivity();
     auto* cap = step && step->screening && vented->heights && vented->heights->full_height ? &step->cap : nullptr;
-    return pressure_driver.d->project(*pressure, input, mode, {trial_flux, mechanical_pressure, u}, options.linear,
-        options.continuity_tolerance, cap, step);
+    return pressure_driver.d->project(frame_pressure(), input, mode, {trial_flux, mechanical_pressure, u},
+        options.linear, options.continuity_tolerance, cap, step);
 }
 
 bool LowMachPressureDriver::Implementation::Border::solve(Implementation& driver, std::span<const double> diagonal,
