@@ -128,8 +128,10 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_phase_fluxes(
     {
         if ((explicit_family && d->is_qbmm_bound(a)) || eqmom_native_detail::bound(d->options, a))
             continue;
-        current.drift[a] = std::make_unique<VectorField>(d->mesh, "phase_drift");
-        current.phase_flux[a] = std::make_unique<FaceField>(d->mesh, 0.0, "phase_carrier_slip_flux");
+        // Every owned entry is assigned below. Exchange each field only
+        // after its complete owned values are available.
+        current.drift[a] = std::make_unique<VectorField>(d->mesh, "phase_drift", false);
+        current.phase_flux[a] = std::make_unique<FaceField>(d->mesh, "phase_carrier_slip_flux", false);
         {
             auto drift = current.drift[a]->owned_write_view();
             for (size_t c = 0; c < nc; ++c)
@@ -184,7 +186,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::transport_population_
     d->transport(current.before, *current.phase_flux[a], dt, current.after, result,
         transport_consistency_detail::Quantity::Population, ale);
 
-    ScalarField number_concentration(d->mesh, 0.0, "transported_population_number");
+    ScalarField number_concentration(d->mesh, "transported_population_number", false);
     FaceField number_flux(d->mesh, 0.0, "conservative_population_number_flux");
     collective_detail::collective_local_validation(mesh, "Transported population numbers",
         [&]
@@ -277,7 +279,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::transport_species_ene
             transport_consistency_detail::Quantity::Species, ale);
         for (size_t c = 0; c < nc; ++c)
             trial.cells[c].phases[a].moles[s] = current.after[c];
-        auto field = std::make_unique<ScalarField>(d->mesh, "transported_species_concentration");
+        auto field = std::make_unique<ScalarField>(d->mesh, "transported_species_concentration", false);
         for (size_t c = 0; c < nc; ++c)
             field->set_owned_value(
                 static_cast<LO>(c), trial.cells[c].phases[a].moles[s] / mesh.cell_volume(static_cast<LO>(c)));
@@ -290,13 +292,13 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::transport_species_ene
         transport_consistency_detail::Quantity::Energy, ale);
     for (size_t c = 0; c < nc; ++c)
         trial.cells[c].phases[a].internal_energy = current.after[c];
-    transported_energy_density.emplace(d->mesh, "transported_energy_operand");
+    transported_energy_density.emplace(d->mesh, "transported_energy_operand", false);
 }
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::accumulate_transport_scales(
     CorrectorState& current, size_t a, bool qbmm_bound, std::optional<ScalarField>& transported_energy_density)
 {
-    ScalarField caloric_carrier_density(d->mesh, "caloric_transport_characteristic");
+    ScalarField caloric_carrier_density(d->mesh, "caloric_transport_characteristic", false);
     collective_detail::collective_local_validation(mesh, "Low-Mach caloric transport scales",
         [&]
         {
@@ -344,10 +346,10 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_material_volu
     // A separately advected passive volume label would introduce a CFL-squared occupancy defect.
     const bool capillary_family = qbmm_detail::active_capillary_family(d->options, a);
     ScalarField phase_trace(
-        d->mesh, capillary_family ? "phase_capillary_donor_volume" : "phase_volume_trace_temperature");
+        d->mesh, capillary_family ? "phase_capillary_donor_volume" : "phase_volume_trace_temperature", false);
     std::optional<ScalarField> phase_pressure;
     if (!capillary_family)
-        phase_pressure.emplace(d->mesh, "phase_volume_trace_pressure");
+        phase_pressure.emplace(d->mesh, "phase_volume_trace_pressure", false);
     current.material_face_fraction[a] = std::make_unique<FaceField>(d->mesh, 0.0, "phase_material_face_fraction");
     FaceField material_volume_flux(d->mesh, 0.0, "phase_material_volume_flux");
     collective_detail::collective_local_validation(mesh, "Phase material EOS traces",

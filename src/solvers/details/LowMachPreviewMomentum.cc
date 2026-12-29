@@ -332,13 +332,14 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
 {
     auto& thermal = closure.thermal;
     const double vented_volume_ratio = closure.vented_volume_ratio;
-    FaceField theta_mesh_correction(d->mesh, 0., "theta_dependent_mesh_volume_correction");
+    std::optional<FaceField> theta_mesh_correction;
     if (ale && !anchored_transport)
     {
+        theta_mesh_correction.emplace(d->mesh, "theta_dependent_mesh_volume_correction", false);
         for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
-            theta_mesh_correction.set_owned_value(static_cast<LO>(f),
+            theta_mesh_correction->set_owned_value(static_cast<LO>(f),
                 momentum.carrier_fraction.local_value(static_cast<LO>(f)) * ale->face_mesh_fluxes()[f]);
-        theta_mesh_correction.sync_ghosts();
+        theta_mesh_correction->sync_ghosts();
     }
     double local_work = 0, local_roundoff = 0, local_work_magnitude = 0, local_raw_roundoff = 0;
     NativeSum local_liquid_volume, local_gas_volume;
@@ -401,7 +402,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                     if (anchored_transport)
                         momentum.target[c] += storage;
                     else
-                        momentum.target[c] += storage + FVM::cell_flux_balance(mesh, theta_mesh_correction, cell);
+                        momentum.target[c] += storage + FVM::cell_flux_balance(mesh, *theta_mesh_correction, cell);
                 }
                 momentum.occupancy = std::max(momentum.occupancy, std::abs(thermal[c].volume - volume) / volume);
                 if (vented)

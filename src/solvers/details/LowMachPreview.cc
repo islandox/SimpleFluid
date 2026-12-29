@@ -482,7 +482,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration
     const auto cell_gradient = solve_momentum(momentum);
     momentum_timer.stop();
     Timer projection_timer(&LowMachHeightTiming::projection_seconds);
-    FaceField predictor(d->mesh, 0.0, "low_mach_velocity_predictor_flux");
+    FaceField predictor(d->mesh, "low_mach_velocity_predictor_flux", false);
     std::vector<double> previous_flux;
     prepare_predictor(predictor, previous_flux);
     std::vector<Vector> predicted_velocity;

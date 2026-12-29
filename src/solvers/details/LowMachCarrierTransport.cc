@@ -563,7 +563,7 @@ void LowMachMixtureSolver::Implementation::UnboundCarrierTransport::accumulate_e
     const GroupColumns& columns, std::size_t column_index)
 {
     const auto& mesh = *solver.mesh;
-    ScalarField caloric_carrier_density(solver.mesh, "caloric_transport_characteristic");
+    ScalarField caloric_carrier_density(solver.mesh, "caloric_transport_characteristic", false);
     collective_detail::collective_local_validation(mesh, "Low-Mach caloric transport scales",
         [&]
         {
