@@ -51,6 +51,7 @@ struct LowMachPressureDriver::Implementation
     Equation::ScalarField correction;
     Equation::VectorField gradient;
     Pack::vector_type pressure_rhs;
+    std::optional<Pack::multi_vector_type> border_sources, border_responses;
     Equation::FaceField candidate_flux, material_flux;
     std::optional<Equation::ScalarField> nonlinear_correction;
     BelosLinearSolver<Equation::Pack> solver;
@@ -86,7 +87,6 @@ struct LowMachPressureDriver::Implementation
         const LinearSolverOptions& options;
         double volume_defect;
         bool single_cap_cell;
-        std::optional<Pack::multi_vector_type> sources, responses;
         MultiRhsSolveOptions solve_options;
 
         bool solve(Implementation& driver, std::span<const double> diagonal, std::span<const double> shift,
@@ -434,17 +434,26 @@ bool LowMachPressureDriver::Implementation::Border::solve(Implementation& driver
     const auto& comm = *map->getComm();
     const auto nc = grid.num_owned_cells();
     const auto gauged = [&](GO row) { return row == closed.gauge; };
+    auto& sources = driver.border_sources;
+    auto& responses = driver.border_responses;
     collective_detail::collective_local_validation(grid, "Bordered pressure columns",
         [&]
         {
-            if (!sources)
+            if (solve_options.column_policies.empty())
             {
                 // When the entire cap belongs to the gauge cell, the datum
                 // fixes its increment to zero. The gauge response is unused
                 // and the cap RHS vanishes on every remaining row.
                 const size_t width = single_cap_cell ? 2 : (cap ? 4 : 3);
-                sources.emplace(map, width);
-                responses.emplace(map, width);
+                // Only storage survives a solve. Every RHS entry is
+                // overwritten below and the solver starts from zero.
+                const auto prepare = [&](auto& columns)
+                {
+                    if (!columns || columns->getNumVectors() != width || columns->getMap().get() != map.get())
+                        columns.emplace(map, width, false);
+                };
+                prepare(sources);
+                prepare(responses);
                 solve_options.solver = options;
                 solve_options.column_policies.resize(width, {options.tolerance, 0., 0.});
                 solve_options.column_policies.front() = {

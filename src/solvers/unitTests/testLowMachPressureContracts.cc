@@ -180,8 +180,8 @@ struct Fixture
     Driver::Result project(const Pressure::Mode& mode, const S::LinearSolverOptions& controls, double tolerance,
         Pressure::CellPressureGradient gradient = Pressure::CellPressureGradient::HomogeneousNeumann)
     {
-        return driver.project(equation, {rho, 1., target, predictor, gradient}, mode,
-            {corrected, mechanical, velocity}, controls, tolerance);
+        return driver.project(equation, {rho, 1., target, predictor, gradient}, mode, {corrected, mechanical, velocity},
+            controls, tolerance);
     }
     Driver::Result project(const S::LinearSolverOptions& controls)
     {
@@ -387,8 +387,7 @@ TEST(LowMachPressureContractsTest, KineticProjectionPreservesTheDirectlyTranspor
     f.configure(.5, anchored, 1.);
     for (size_t c = 0; c < f.target.size(); ++c)
         f.target[c] = f.lower(static_cast<LO>(c)) ? anchored : -anchored;
-    const auto result =
-        f.project(Pressure::KineticMaterial{f.chi, f.theta, f.slip, f.predictor}, f.linear(), 0x1p-150);
+    const auto result = f.project(Pressure::KineticMaterial{f.chi, f.theta, f.slip, f.predictor}, f.linear(), 0x1p-150);
     // A conventional slip offset would round the anchored perturbation out of
     // .5*phi0 + S. No pressure response is required when W0 meets the target.
     EXPECT_TRUE(result.linear.converged);
@@ -453,8 +452,8 @@ TEST(LowMachPressureContractsTest, AnchoredRecoveryUsesFrozenInputsAndRejectsAli
     reference.sync_ghosts();
     for (size_t c = 0; c < f.target.size(); ++c)
         f.target[c] = f.lower(static_cast<LO>(c)) ? .875 : -.875;
-    const auto closed = f.equation.close({f.rho, 1., f.target, f.predictor},
-        Pressure::KineticMaterial{f.chi, f.theta, f.slip, reference}, 1e-12);
+    const auto closed = f.equation.close(
+        {f.rho, 1., f.target, f.predictor}, Pressure::KineticMaterial{f.chi, f.theta, f.slip, reference}, 1e-12);
 
     // W0=.125 at phi0=.25 requires corrected phi=1.25. The frozen carrier mobility
     // is .25, so the pressure difference must be 3 when the predictor is .5.
@@ -474,8 +473,8 @@ TEST(LowMachPressureContractsTest, AnchoredRecoveryUsesFrozenInputsAndRejectsAli
     Pressure::VectorField gradient(f.grid, "recovered_gradient");
     const Pressure::State state{f.corrected, f.mechanical, f.velocity};
     const auto before = f.snapshot();
-    EXPECT_THROW((void) f.equation.recover_candidate(closed, correction, state, {f.corrected, gradient}),
-        std::exception);
+    EXPECT_THROW(
+        (void) f.equation.recover_candidate(closed, correction, state, {f.corrected, gradient}), std::exception);
     f.unchanged(before);
     const auto candidate = f.equation.recover_candidate(closed, correction, state, {flux, gradient});
     EXPECT_DOUBLE_EQ(candidate.residuals.maximum_continuity_residual, 0.);
@@ -976,10 +975,10 @@ TEST(LowMachPressureContractsTest, MovingAnchorProjectsRelativeMaterialAndKeepsA
             EXPECT_NEAR(f.corrected.value(face), 1.25 * f.orientation(face), 2e-12);
 
     f.reset_outputs();
-    const auto interior = driver.project(equation,
-        {f.rho, 1., f.target, f.predictor, Pressure::CellPressureGradient::Interior},
-        Pressure::AnchoredMaterialALE{{f.chi, f.theta, f.slip, reference}, ale},
-        {f.corrected, f.mechanical, f.velocity}, f.linear(), 1e-12);
+    const auto interior =
+        driver.project(equation, {f.rho, 1., f.target, f.predictor, Pressure::CellPressureGradient::Interior},
+            Pressure::AnchoredMaterialALE{{f.chi, f.theta, f.slip, reference}, ale},
+            {f.corrected, f.mechanical, f.velocity}, f.linear(), 1e-12);
     EXPECT_TRUE(interior.linear.converged);
     EXPECT_LE(interior.maximum_continuity_residual, 1e-12);
     for (const auto face : f.corrected.owned_face_ids())
@@ -1205,6 +1204,60 @@ TEST(LowMachPressureContractsTest, VentedCapConstrainsTheAreaWeightedDatumAcross
     motion.rollback_trial();
 }
 
+TEST(LowMachPressureContractsTest, VentedDriverReplacesColumnsAcrossCapWidthsAndGauges)
+{
+    auto grid = std::make_shared<Mesh>(std::make_shared<S::Meshes::OrthogonalCartesian3D>(
+        S::Vec3D<S::ArrReal>{S::ArrReal{0., 1., 3.}, S::ArrReal{0., 1.}, S::ArrReal{0., 1., 2.}}));
+    S::PlanarALEMeshMotion<Pressure::Pack> motion(grid);
+    motion.begin_trial(2., 1.);
+    const auto ale = S::FVM::make_validated_planar_ale_control_volume_state(*grid, motion);
+    Pressure equation(grid);
+    Driver driver(grid);
+    Pressure::ScalarField rho(grid, 2., "density"), pressure(grid, 0., "mechanical_pressure");
+    Pressure::VectorField velocity(grid, Vector{}, "velocity");
+    Pressure::FaceField theta(grid, 1., "material_fraction"), material(grid, 0., "relative_anchor"),
+        predictor(grid, 0., "predictor_carrier"), corrected(grid, 0., "corrected_carrier");
+    std::vector<unsigned char> cap(grid->num_owned_faces());
+    std::vector<double> target(grid->num_owned_cells()), chi(target.size(), .125);
+    // A 3 Pa drop across 1.5 m drives 1 m^3/s in each layer. The
+    // area-weighted mean of (2, -1) is zero on the two-face cap.
+    // Switch to either face alone, reversing flow at unchanged width.
+    for (const int side : {0, -1, 1, 0})
+    {
+        SCOPED_TRACE(side);
+        const double scale = side == 1 ? -2. : 1.;
+        const double datum = side == 0 ? 0. : side < 0 ? 2. : -1.;
+        const auto left = [&](size_t c) { return grid->cell_centroid(static_cast<LO>(c)).x < 1.; };
+        const auto increment = [&](size_t c) { return scale * ((left(c) ? 2. : -1.) - datum); };
+        for (const auto face : predictor.owned_face_ids())
+        {
+            const auto center = grid->face_centroid(face);
+            cap[face] = grid->is_geometry_exterior_face(face) && center.z == 2. &&
+                        (side == 0 || ((center.x < 1.) == (side < 0)));
+        }
+        for (size_t c = 0; c < target.size(); ++c)
+            target[c] = (left(c) ? scale : -scale) + chi[c] * increment(c);
+        pressure.put_value(0.);
+        velocity.put_value(Vector{});
+        S::LinearSolverOptions linear;
+        linear.tolerance = 1e-13;
+        linear.verbosity = 0;
+        if (side == 1)
+            linear.max_batch_width = 1;
+        const auto projected = driver.project(equation,
+            {rho, 1., target, predictor, Pressure::CellPressureGradient::HomogeneousNeumann, Pressure::VentedCap{cap}},
+            Pressure::AnchoredMaterialALE{{chi, theta, material, predictor}, ale}, {corrected, pressure, velocity},
+            linear, 1e-12);
+        EXPECT_EQ(projected.linear.column_statistics.size(), side == 0 ? 3u : 2u);
+        EXPECT_TRUE(projected.linear.converged);
+        EXPECT_NEAR(projected.vented_volume_rate_defect, 0., 2.e-12);
+        EXPECT_LE(projected.maximum_linearized_continuity_residual, 2.e-12);
+        for (size_t c = 0; c < target.size(); ++c)
+            EXPECT_NEAR(pressure.owned_value(static_cast<LO>(c)), increment(c), 2.e-12);
+    }
+    motion.rollback_trial();
+}
+
 TEST(LowMachPressureContractsTest, MovingAbsoluteMaterialUsesInteriorGradientAndSweptWallTarget)
 {
     Fixture f;
@@ -1215,15 +1268,13 @@ TEST(LowMachPressureContractsTest, MovingAbsoluteMaterialUsesInteriorGradientAnd
     Driver driver(f.grid);
     constexpr double theta = .75;
     const auto expected_flux = [&](LO face)
-    {
-        return f.grid->is_geometry_exterior_face(face) ? ale.face_mesh_fluxes()[face] : 1.25 * f.orientation(face);
-    };
+    { return f.grid->is_geometry_exterior_face(face) ? ale.face_mesh_fluxes()[face] : 1.25 * f.orientation(face); };
     for (const auto face : f.theta.owned_face_ids())
     {
         f.theta.set_owned_value(face, theta);
         f.slip.set_owned_value(face, 0.);
-        f.predictor.set_owned_value(face,
-            f.grid->is_geometry_exterior_face(face) ? ale.face_mesh_fluxes()[face] : .5 * f.orientation(face));
+        f.predictor.set_owned_value(
+            face, f.grid->is_geometry_exterior_face(face) ? ale.face_mesh_fluxes()[face] : .5 * f.orientation(face));
     }
     f.theta.sync_ghosts();
     f.slip.sync_ghosts();
