@@ -163,15 +163,22 @@ void add_atom_to_block(
         }
         return;
     }
+    const ScaledMass::Factor local(y);
+    const bool nearest = std::fegetround() == FE_TONEAREST;
     auto term = ScaledMass::product({count});
     for (std::size_t k = 0; k < block.size(); ++k)
     {
         const double amount = term.in_units(0);
         require(std::isfinite(amount), IntegrationFailure, "Nonfinite EQMOM source moment product.");
-        term.append_to(block[k], 0);
-        if (!paired.empty())
-            term.append_to(paired[k], 0);
-        term = term.times(y);
+        // Scale each part once for both ledgers and keep the compensated addition order.
+        for (const double part : term.mantissa.components())
+        {
+            const double scaled = eqmom_coordinate_detail::dyadic_scale(part, term.exponent);
+            block[k] += scaled;
+            if (!paired.empty())
+                paired[k] += scaled;
+        }
+        term.multiply_by(local, nearest);
     }
 }
 } // namespace
