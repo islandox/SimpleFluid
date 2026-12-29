@@ -15,6 +15,7 @@
 #include <iomanip>
 #include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <vector>
 
 namespace
@@ -105,6 +106,53 @@ TEST(VariableDensityMomentumTest, ReusedDriverReadsEachForceOnceAndRefreshesAllC
     initial.sync_ghosts();
     EXPECT_TRUE(advance({-8., 12., 4.}).converged);
     check(3, {-3., 1., 4.});
+}
+
+TEST(VariableDensityMomentumTest, ComponentWallChangesAndLateRejectionPreserveVelocity)
+{
+    const auto grid = mesh();
+    using Traits = MeshFieldTraits<Pack, Handle>;
+    using Equation = VariableDensityMomentumEquation<Pack, Handle>;
+    Traits::scalar_cell_type density(grid, 2., "density"), viscosity(grid, .5, "viscosity");
+    Traits::scalar_face_type flux(grid, 0., "mass_flux");
+    Traits::vector_cell_type initial(grid, vec3<double>{1., -2., 3.}, "old_velocity"),
+        velocity(grid, vec3<double>{9., 8., 7.}, "velocity");
+    Equation equation(grid);
+    VariableDensityMomentumDriver<Pack, Handle> driver(grid);
+    Equation::StepInputs input{initial, density, density, flux, viscosity, .5};
+    bool reject = false;
+    // An empty owner supplies no wall law. Every rank still takes the
+    // same matrix assembly path and sees the final component failure.
+    if (grid->num_owned_cells())
+    {
+        input.boundary = [&](int, size_t, size_t axis)
+        {
+            if (reject && axis == 2)
+                throw std::runtime_error("Rejected third momentum component.");
+            return BoundaryCondition{axis == 1 ? BoundaryConditionType::Neumann : BoundaryConditionType::Dirichlet, 0.};
+        };
+        input.boundary_value = [](int, size_t, size_t axis) { return axis == 0 ? 2. : -1.; };
+    }
+    for (const auto treatment : {FVM::NonOrthogonalTreatment::Explicit, FVM::NonOrthogonalTreatment::Implicit})
+    {
+        input.treatment = treatment;
+        velocity.put_value({9., 8., 7.});
+        reject = true;
+        EXPECT_THROW((void) driver.advance(equation, input, velocity), std::exception);
+        if (grid->num_owned_cells())
+            EXPECT_EQ(velocity.value(0), (vec3<double>{9., 8., 7.}));
+        reject = false;
+        EXPECT_TRUE(driver.advance(equation, input, velocity).converged);
+        if (grid->num_owned_cells())
+        {
+            // Unit cube. The storage coefficient is 4, and each of the
+            // six Dirichlet faces contributes 0.5 / 0.5 = 1.
+            const auto u = velocity.value(0);
+            EXPECT_NEAR(u.x, (4. + 6. * 2.) / 10., 2.e-12);
+            EXPECT_NEAR(u.y, -2., 2.e-12);
+            EXPECT_NEAR(u.z, (4. * 3. - 6.) / 10., 2.e-12);
+        }
+    }
 }
 
 TEST(VariableDensityMomentumTest, CanonicalFaceMassFluxIsNotMultipliedByDensityAgain)

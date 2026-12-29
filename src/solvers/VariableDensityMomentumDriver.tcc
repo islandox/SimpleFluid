@@ -6,6 +6,7 @@
 #include "solvers/VariableDensityMomentumDriver.hh"
 
 #include "FVM/TransportSystemFactory.hh"
+#include "FVM/details/FieldStoredTransportSystem.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/EquationValidation.hh"
 #include "equations/details/LinearSolverOptionAgreement.hh"
@@ -103,9 +104,14 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
             EquationValidation::require_mesh_match(*d_mesh, velocity, "VariableDensityMomentumDriver");
             BelosLinearSolver<Pack>::validate_options(linear);
         });
+    // Explicit correction has the same two-point graph for all axes. With
+    // implicit diffusion an axis-dependent boundary can change its stencil.
+    const bool common_graph =
+        input.treatment == FVM::NonOrthogonalTreatment::Explicit || (!input.boundary && !input.boundary_value);
     const auto controls = collective_detail::linear_controls(
-        linear, linear.absolute_tolerance, linear.max_batch_width, linear.multi_rhs_policy);
-    if (!collective_detail::uniform_controls(*d_mesh->owned_cell_map()->getComm(), controls))
+        linear, linear.absolute_tolerance, linear.max_batch_width, linear.multi_rhs_policy, common_graph);
+    const bool uniform = collective_detail::uniform_controls(*d_mesh->owned_cell_map()->getComm(), controls);
+    if (!uniform)
     {
         // Preserve the option-specific diagnostics before any force callback or solve.
         collective_detail::require_uniform_linear_options(*d_mesh, linear, "Momentum");
@@ -114,6 +120,11 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
     }
     equation.prepare_step(input, d_scratch);
     d_geometry.refresh();
+    // A boundary callback may be absent on an empty owner. Fall back
+    // collectively whenever ranks differ on graph eligibility.
+    const bool reuse = uniform && common_graph;
+    Teuchos::RCP<typename Pack::matrix_type> matrix;
+    FVM::detail::StoredTransportSymbolicPlan<Pack> plan;
     LinearSolveSummary summary;
     for (size_t axis = 0; axis < 3; ++axis)
     {
@@ -125,16 +136,22 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
         if (diffusion_correction_in_force)
             component.options.correction.lagged_field = nullptr;
         d_component.owned_data().update(scalar_type{1}, component.terms.history.old_values.owned_data(), scalar_type{});
-        // Component boundary types and diffusivity can change stencil columns. Assemble a fresh graph
-        // for each axis and retain RHS storage and compatible Krylov workspace across solves.
+        // The graph lives for this step only. Each component gets a new
+        // right-hand side, current coefficients and its own numeric setup.
+        d_solver.notify_operator_values_changed();
         auto system = Factory::assemble(std::move(component.terms), std::move(component.boundary), component.options,
-            {.geometry_cache = &d_geometry, .ale = component.ale, .cached_rhs = d_rhs});
+            {.cached_matrix = matrix,
+                .geometry_cache = &d_geometry,
+                .ale = component.ale,
+                .symbolic_plan = reuse ? &plan : nullptr,
+                .cached_rhs = d_rhs});
+        if (reuse)
+            matrix = system.matrix;
         if (component.bidirectional_mass_flux)
             assemble_counterflow(*system.matrix, *component.bidirectional_mass_flux);
 
         assembly.stop();
         d_rhs = system.rhs;
-        d_solver.notify_operator_values_changed();
         const auto statistics =
             d_solver.solve_with_statistics(system.matrix, *system.rhs, d_component.owned_data(), linear);
         summary.add(statistics);
