@@ -11,6 +11,7 @@
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <array>
+#include <cmath>
 #include <gtest/gtest.h>
 #include <iomanip>
 #include <limits>
@@ -66,6 +67,42 @@ TEST(VariableDensityMomentumTest, NativeStorageUsesActualOldAndNewDensityAndPhys
     Teuchos::reduceAll(*comm, Teuchos::REDUCE_SUM, 1, &local_empty, &empty);
     EXPECT_EQ(empty, comm->getSize() - 1);
     momentum_balance<Handle>(grid);
+}
+
+TEST(VariableDensityMomentumTest, InvalidOrInconsistentStepInputsRejectBeforeExchangeAndRecover)
+{
+    using Equation = VariableDensityMomentumEquation<Pack, Handle>;
+    auto grid = mesh();
+    const auto comm = grid->owned_cell_map()->getComm();
+    Equation equation(grid);
+    Equation::ComponentScratch scratch(grid);
+    Equation::field_type density(grid, 1., "density"), viscosity(grid, 0., "viscosity");
+    Equation::velocity_field_type velocity(grid, vec3<double>{1., 2., 3.}, "velocity");
+    Equation::face_field_type rates(grid, 0., "rates");
+    Equation::StepInputs input{velocity, density, density, rates, viscosity, .125};
+    const bool last = comm->getRank() + 1 == comm->getSize();
+    if (last)
+        input.time_step = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW(equation.prepare_step(input, scratch), std::exception);
+    input.time_step = .125;
+    if (comm->getSize() > 1)
+    {
+        // Even a one-ulp change on an empty owner is a different step.
+        if (last)
+            input.time_step = std::nextafter(.125, 1.);
+        EXPECT_THROW(equation.prepare_step(input, scratch), std::invalid_argument);
+        input.time_step = .125;
+        if (last)
+            input.bidirectional_mass_flux = &rates;
+        EXPECT_THROW(equation.prepare_step(input, scratch), std::invalid_argument);
+        input.bidirectional_mass_flux = nullptr;
+        if (last)
+            input.treatment = FVM::NonOrthogonalTreatment::Explicit;
+        EXPECT_THROW(equation.prepare_step(input, scratch), std::invalid_argument);
+        input.treatment = FVM::NonOrthogonalTreatment::Implicit;
+    }
+    EXPECT_NO_THROW(equation.prepare_step(input, scratch));
+    EXPECT_NO_THROW((void) equation.close_component(2, input, scratch));
 }
 
 TEST(VariableDensityMomentumTest, ReusedDriverReadsEachForceOnceAndRefreshesAllComponentsAfterRejection)

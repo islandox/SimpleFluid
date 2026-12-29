@@ -10,9 +10,12 @@
 #include "parallel/CollectiveAgreement.hh"
 #include "utils/DEBUG_MACROS.h"
 
+#include <Teuchos_CommHelpers.hpp>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
+#include <type_traits>
 
 namespace SimpleFluid
 {
@@ -26,7 +29,7 @@ template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 void VariableDensityMomentumEquation<Pack, MeshType>::prepare_step(
     const StepInputs& input, ComponentScratch& scratch) const
 {
-    collective_detail::collective_local_validation(*d_mesh, "Variable-density momentum inputs",
+    const auto error = detail::capture_local_failure(
         [&]
         {
             if (!std::isfinite(input.time_step) || input.time_step <= 0)
@@ -82,12 +85,26 @@ void VariableDensityMomentumEquation<Pack, MeshType>::prepare_step(
                     force_density(c, axis) = force.component(axis);
             }
         });
-    collective_detail::require_uniform_value(*d_mesh, input.time_step, "Variable-density momentum timestep");
-    collective_detail::require_uniform_value(*d_mesh,
-        int(input.ale != nullptr) | (int(input.bidirectional_mass_flux != nullptr) << 1),
-        "Variable-density momentum ALE and counterflow selection");
-    collective_detail::require_uniform_value(
-        *d_mesh, int(input.treatment), "Variable-density momentum correction policy");
+    // The input checks are local. Agree failures and the extrema of
+    // every step control before any rank starts the force exchange.
+    using Control = std::common_type_t<double, scalar_type>;
+    const Control dt = error ? 0 : input.time_step;
+    const Control selection = int(input.ale != nullptr) | (int(input.bidirectional_mass_flux != nullptr) << 1);
+    const Control treatment = static_cast<int>(input.treatment);
+    const std::array<Control, 7> local{error ? 1. : 0., dt, -dt, selection, -selection, treatment, -treatment};
+    std::array<Control, 7> global{};
+    Teuchos::reduceAll(
+        *d_mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, int(local.size()), local.data(), global.data());
+    if (global[0])
+        detail::throw_collective_failure(
+            error, [] { return std::runtime_error("Variable-density momentum inputs failed on another rank."); });
+    if (global[1] != -global[2])
+        throw std::invalid_argument("Variable-density momentum timestep must agree on every rank.");
+    if (global[3] != -global[4])
+        throw std::invalid_argument(
+            "Variable-density momentum ALE and counterflow selection must agree on every rank.");
+    if (global[5] != -global[6])
+        throw std::invalid_argument("Variable-density momentum correction policy must agree on every rank.");
     scratch.force_density.sync_ghosts();
 }
 
