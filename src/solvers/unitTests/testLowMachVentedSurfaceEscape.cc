@@ -3165,12 +3165,14 @@ TEST_F(LowMachVentedSurfaceEscape, CoupledPicardBoundsCapDeferralAndInvalidatesF
     EXPECT_TRUE(step.defer_sweep(2, 2.5, 1., true));
     EXPECT_FALSE(step.defer_sweep(3, 2., 1., true));
     step.stable_response = true;
+    EXPECT_TRUE(step.may_defer_sweep(0, 1.75));
+    EXPECT_FALSE(step.may_defer_sweep(0, 2.));
     EXPECT_TRUE(step.defer_sweep(0, 1.75, 1., true));
     EXPECT_FALSE(step.stable_response);
     EXPECT_FALSE(step.defer_sweep(1, 1.75, 1., true));
     EXPECT_FALSE(step.defer_sweep(2, 1.8, 1., true));
     EXPECT_FALSE(step.defer_sweep(3, 1.7, 1., false));
-    step.refresh_cap = [](auto&) {};
+    step.refresh_cap = [](auto&, double) {};
     EXPECT_FALSE(step.defer_sweep(4, 1.6, 1., true));
     step.cap.pressure_per_rate = {1.};
     step.active_compliance = {2.};
@@ -3334,6 +3336,31 @@ TEST_F(LowMachVentedSurfaceEscape, CoupledPicardSectionalBirthFilmAndCapillaryIn
     check_same_surface(*replay.diagnostics().vented_surface, surface);
     EXPECT_EQ(column.controller->serialize_coupled_restart(), checkpoint);
     EXPECT_EQ(column.mesh->geometry_epoch(), epoch);
+}
+
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardCapRateUsesOnlyRepresentableUnclippedProposals)
+{
+    vented_detail::CoupledStep step;
+    step.area = 2.;
+    step.lower = .5;
+    step.upper = 1.5;
+    step.cap.fraction = .5;
+    EXPECT_EQ(step.represented_cap_rate(1., 1., .25), 0.);
+    step.screening = 1.;
+    // A one-unit defect gives a quarter-unit height change and a
+    // two-unit volume rate at this time step.
+    EXPECT_EQ(step.represented_cap_rate(1., 1., .25), 2.);
+    EXPECT_EQ(step.represented_cap_rate(1., -1., .25), -2.);
+    EXPECT_EQ(step.represented_cap_rate(1., 3., .25), 0.);
+    EXPECT_EQ(step.represented_cap_rate(1., -3., .25), 0.);
+    EXPECT_EQ(step.represented_cap_rate(1., std::numeric_limits<double>::epsilon(), .25), 0.);
+    // The rounded product is half an ulp but a fused update
+    // would round up to the next representable elevation.
+    constexpr auto epsilon = std::numeric_limits<double>::epsilon();
+    step.cap.fraction = std::nextafter(1., 0.);
+    EXPECT_EQ(step.represented_cap_rate(1., epsilon * (1. + epsilon), .25), 0.);
+    step.screening = 0.;
+    EXPECT_EQ(step.represented_cap_rate(1., 1., .25), 0.);
 }
 
 TEST_F(LowMachVentedSurfaceEscape, CoupledPicardScreenedStepRespectsDirectionAndBothBounds)

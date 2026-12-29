@@ -109,7 +109,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
         std::vector<double> pressure_per_rate;
     } cap;
     // Valid only between projection and the height decision on this frame.
-    std::function<void(CapResponse&)> refresh_cap;
+    std::function<void(CoupledStep&, double)> refresh_cap;
     int evaluations = 0;
     double volume_absolute = 0., volume_relative = 0.;
     double level_absolute_volume = 0., level_relative = 0.;
@@ -138,6 +138,13 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
         refresh_cap = {};
     }
 
+    // Test the prerequisites that do not depend on the endpoint tangent.
+    [[nodiscard]] bool may_defer_sweep(int iteration, double projected) const
+    {
+        return screening && std::abs(projected) < std::abs(previous_projection) &&
+               (iteration == 0 ? stable_response : deferred_sweeps < 2);
+    }
+
     // Only the next iterate is affected. A measured or rate-driven move
     // always takes priority over an unresolved provisional correction.
     [[nodiscard]] bool defer_sweep(int iteration, double projected, double threshold, bool eligible)
@@ -148,10 +155,9 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
         // pressure modes settle. Compare only actual requests to move.
         if (!eligible)
             return false;
-        const bool improving = std::abs(projected) < std::abs(previous_projection);
+        const bool possible = may_defer_sweep(iteration, projected);
         previous_projection = projected;
-        if (!improving || deferred_sweeps >= 2 || (!stable_response && iteration == 0) || !screening || refresh_cap ||
-            !(cap.fraction > 0. && std::abs(projected) * cap.fraction <= threshold))
+        if (!possible || refresh_cap || !(cap.fraction > 0. && std::abs(projected) * cap.fraction <= threshold))
             return false;
         ++deferred_sweeps;
         stable_response = false;
@@ -177,6 +183,24 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
         screening.reset();
         stable_response = false;
         support_changed = true;
+    }
+
+    // A zero result requests an ordinary tangent refresh. Only certify
+    // the unbounded screened proposal if it survives height rounding.
+    [[nodiscard]] double represented_cap_rate(double elevation, double predicted, double dt) const
+    {
+        if (!(screening.value_or(0.) > 0. && cap.fraction > 0.))
+            return 0.;
+        // The controller adds the screened displacement to the current
+        // elevation. Require the fused and separately rounded proposals
+        // to agree even under contraction across statements.
+        const double displacement = predicted / area;
+        const volatile double increment = displacement * cap.fraction;
+        const double next = elevation + increment;
+        if (next != std::fma(displacement, cap.fraction, elevation) || !(next >= lower && next <= upper) ||
+            next == elevation)
+            return 0.;
+        return ((next - elevation) / dt) * area;
     }
 
     [[nodiscard]] bool can_move(double elevation, double correction) const

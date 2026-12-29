@@ -369,6 +369,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
             if (step.screening && (volume_move || rate_move))
                 step.update_screening(mesh, accepted, momentum.volume_susceptibility, dt);
         }
+        const bool provisional = volume_move && !rate_move && !converged && eqmom_sources;
         // Decide with the endpoint sensitivity. A pending refresh alone
         // must not force a restage before we know the actual cap sweep.
         if ((volume_move || rate_move) && step.refresh_cap)
@@ -376,10 +377,14 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
             auto* timing = height_timing_detail::current;
             linear_timing_detail::Scope linear_work(timing ? &timing->pressure : nullptr);
             height_timing_detail::Timer timer(&LowMachHeightTiming::projection_seconds);
-            step.refresh_cap(step.cap);
+            // A frozen proposal certifies a move, not the tangent required to defer it.
+            const bool may_hold = provisional && step.may_defer_sweep(current.iteration, predicted);
+            const double rate = !force && !converged && current.iteration == 0 && !may_hold
+                                    ? step.represented_cap_rate(vented->heights->target, predicted, dt)
+                                    : 0.;
+            step.refresh_cap(step, rate);
             step.refresh_cap = {};
         }
-        const bool provisional = volume_move && !rate_move && !converged && eqmom_sources;
         const bool deferred = step.defer_sweep(current.iteration, predicted, threshold, provisional);
         if (!deferred && (volume_move || rate_move))
         {

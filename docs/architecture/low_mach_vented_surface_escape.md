@@ -384,10 +384,26 @@ For a cap spanning several cells, an additional grounded right-hand
 side $c$ uses the same border as $w$.
 Test the change in this equation at the final pressure tangent. If it
 exceeds the linear tolerance on the volume weights, refresh the
-sensitivity only when proposing a height move. This extra cap solve
-does not change the pressure projection or call the source provider.
-The sensitivity-only solve skips the zero continuity column and solves
-the three response columns with their original residual policies.
+sensitivity only when proposing a height move. There is one shortcut for
+a frozen height guess on an unforced first corrector that passes in
+one pressure solve. This requires round-to-nearest on every rank.
+If a provisional move could be deferred, refresh the endpoint tangent
+before deciding whether to hold the height. The shortcut applies only
+when the decision to move is already fixed. The sensitivity-only solve
+masks the zero continuity column and retains the residual policies of
+the remaining one or three columns.
+Test the combined pressure increment at both the ideal screened rate
+and the rate implied by the represented elevation and vessel area.
+Check both fused and separately rounded pressure updates. In each cell
+the pressure must lie strictly within its interval, stay
+on the original source branch and have an integrated compression error
+relative to cell volume within both the pressure predictor and linear
+tolerances. If every rank passes, use this frozen proposal directly.
+This checks the proposed increment only. A clipped or unrepresentable
+move, ambiguous height rounding, measured volume update, nonlinear
+refinement or failed check keeps the tangent refresh. Both paths retain
+the original projection, the geometry and datum adjustment and all
+acceptance tests after restaging.
 The resulting fraction $f$ gives $\Delta h=f r/A$. Transfer the pressure
 guess using $q/f$ times the actual cap volume rate change, so a bounded
 or rounded elevation uses the corresponding pressure increment. The

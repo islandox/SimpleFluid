@@ -6,6 +6,7 @@
 #include <Teuchos_CommHelpers.hpp>
 #include <Tpetra_Core.hpp>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstdlib>
 #include <gtest/gtest.h>
@@ -87,6 +88,70 @@ TEST_F(LowMachPressurePredictor, StationaryIncrementResolvesSubnormalRowsOnOneOr
         ASSERT_TRUE(norm);
         EXPECT_EQ(*norm, 2. * smallest);
     }
+}
+
+TEST_F(LowMachPressurePredictor, FrozenCapProposalChecksBothRatesAndEveryOwner)
+{
+    const bool owner = comm->getRank() == comm->getSize() - 1;
+    std::vector<GasResponse> gas(owner ? 1 : 0);
+    const std::vector<double> first(gas.size(), .25), slope(gas.size(), .5), fixed(gas.size(), 1.);
+    std::vector<PressureInterval> interval(gas.size(), {1., -2., 2.});
+    const PressurePredictor predictor{gas, fixed, 1, .5, interval, 1.e-12};
+    const auto resolved = [&](double ideal, double represented)
+    { return predictor.resolves_cap_move(*comm, first, slope, ideal, represented, 1.e-10); };
+    if (owner)
+        gas.front().hinge = {4., 1., 1., true};
+    EXPECT_TRUE(resolved(1., 1.25));
+    EXPECT_FALSE(resolved(1., 2.)); // Only the represented move crosses onset.
+    EXPECT_FALSE(resolved(2., 1.));
+    EXPECT_FALSE(resolved(1., 0.));
+    EXPECT_FALSE(resolved(1., -1.));
+    EXPECT_FALSE(resolved(1., std::numeric_limits<double>::infinity()));
+    if (owner)
+        gas.front().hinge = {};
+    EXPECT_FALSE(resolved(3.5, 3.5)); // Upper bound is open.
+    EXPECT_TRUE(resolved(3., 3.));
+
+    // A directed mode on an empty rank still vetoes the shortcut.
+    const int rounding = std::fegetround();
+    if (comm->getRank() == 0)
+        EXPECT_EQ(std::fesetround(FE_UPWARD), 0);
+    EXPECT_FALSE(resolved(3., 3.));
+    EXPECT_EQ(std::fesetround(rounding), 0);
+    EXPECT_TRUE(resolved(3., 3.));
+
+    // A rounded product of two plus a nearly cancelling offset
+    // lands at the open upper bound. The exact product is 2 - 2*eps^2.
+    constexpr double eps = std::numeric_limits<double>::epsilon();
+    constexpr double rate = 2. * (1. - eps);
+    const std::vector<double> start(gas.size(), -2. + eps), response(gas.size(), 1. + eps);
+    if (owner)
+        interval[0] = {1., -3., eps};
+    EXPECT_FALSE(predictor.resolves_cap_move(*comm, start, response, rate, rate, 1.e-10));
+    if (owner)
+        interval[0].upper = std::nextafter(eps, 1.);
+    EXPECT_TRUE(predictor.resolves_cap_move(*comm, start, response, rate, rate, 1.e-10));
+}
+
+TEST_F(LowMachPressurePredictor, FrozenCapChecksNonlinearCompressionAtTheCellVolumeScale)
+{
+    const bool owner = comm->getRank() == 0;
+    std::vector<GasResponse> gas(owner ? 1 : 0);
+    if (owner)
+    {
+        gas.front().inventory.pressure = 100.;
+        gas.front().inventory.segments.push_back({1., 1., {{1., 100., 0.}}});
+        gas.front().isothermal = .01;
+    }
+    const std::vector<double> fixed(gas.size(), .01), first(gas.size(), 0.), slope(gas.size(), 1.);
+    const std::vector<PressureInterval> interval(gas.size(), {2., -90., 90.});
+    // Compression dp/(100+dp) differs from dp/100 by
+    // dp^2/(100*(100+dp)). Normalize this by the two-unit cell volume.
+    const double reference = 1. / (100. * 101. * 2.);
+    const PressurePredictor predictor{gas, fixed, 1, 1., interval, 1.01 * reference};
+    EXPECT_TRUE(predictor.resolves_cap_move(*comm, first, slope, 1., 1., 2. * reference));
+    EXPECT_FALSE(predictor.resolves_cap_move(*comm, first, slope, 1., 1., .99 * reference));
+    EXPECT_FALSE(predictor.resolves_cap_move(*comm, first, slope, 1., 1.1, 2. * reference));
 }
 
 TEST_F(LowMachPressurePredictor, ExactRootOnEitherSideAndNoSolveAtTheKink)

@@ -6,9 +6,11 @@
 #include "parallel/CollectiveAgreement.hh"
 #include "solvers/details/LowMachGasResponse.hh"
 #include "utils/CompensatedSum.hh"
+#include "utils/details/FloatingPointMode.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -96,6 +98,44 @@ struct SIMPLEFLUID_SOLVERS_LOCAL PressurePredictor
     [[nodiscard]] bool crossed(size_t c, double from, double to) const
     {
         return std::ranges::any_of(phases(c), [&](const auto& phase) { return phase.crossed(from, to); });
+    }
+
+    /** Check the combined frozen pressure proposal at the ideal cap rate and
+     * the rate implied by the represented elevation. Each rank tests its own
+     * cells before all ranks choose the same response or tangent refresh.
+     */
+    [[nodiscard]] bool resolves_cap_move(const Teuchos::Comm<int>& comm, std::span<const double> first,
+        std::span<const double> pressure_per_rate, double ideal, double represented, double linear_tolerance) const
+    {
+        const double limit = std::min(linear_tolerance, tolerance);
+        const auto n = first.size();
+        int invalid = SimpleFluid::detail::floating_point_mode() != FE_TONEAREST || intervals.size() != n ||
+                      fixed.size() != n || pressure_per_rate.size() != n ||
+                      !(limit > 0. && std::isfinite(limit) && std::isfinite(ideal) && std::isfinite(represented)) ||
+                      ideal == 0. || represented == 0. || std::signbit(ideal) != std::signbit(represented);
+        for (size_t c = 0; !invalid && c < n; ++c)
+        {
+            const double tangent = gas_slope(phases(c), fixed[c], 0.);
+            const auto resolved = [&](double dp)
+            {
+                const auto q = evaluate(c, dp);
+                return q.valid && !crossed(c, 0., dp) &&
+                       std::abs(std::fma(-tangent, dp, q.change)) / intervals[c].volume <= limit;
+            };
+            const auto resolved_rate = [&](double rate)
+            {
+                // A separate multiply and add can land on a kink or an
+                // interval endpoint even if the fused update is interior.
+                const double fused = std::fma(rate, pressure_per_rate[c], first[c]);
+                const volatile double product = rate * pressure_per_rate[c];
+                const double separate = first[c] + product;
+                return resolved(fused) && (separate == fused || resolved(separate));
+            };
+            invalid = !resolved_rate(ideal) || (represented != ideal && !resolved_rate(represented));
+        }
+        int rejected = 0;
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &invalid, &rejected);
+        return rejected == 0;
     }
 
     // With H=L+diag(Q'(x)/dt), solve H s=-F(x) directly for x+s.

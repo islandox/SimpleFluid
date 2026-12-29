@@ -93,7 +93,7 @@ struct LowMachPressureDriver::Implementation
         bool solve(Implementation& driver, std::span<const double> diagonal, std::span<const double> shift,
             std::span<double> pressure, double& defect, Result& result, CapResponse* cap);
 
-        void defer_cap(Implementation& driver, vented_detail::CoupledStep& step, double dt);
+        void defer_cap(Implementation& driver, vented_detail::CoupledStep& step, double dt, bool linear);
         std::optional<Equation::Candidate> refine(Implementation& driver, const Equation::State& state,
             Equation::FaceField& flux, Result& result, CapResponse* cap, vented_detail::CoupledStep& step, double dt);
     };
@@ -585,9 +585,9 @@ bool LowMachPressureDriver::Implementation::Border::solve(Implementation& driver
 
 // A pressure step may pass in one solve while moving the cap would still
 // need a different tangent. Keep the same graph until the restage decision.
-// No extra sensitivity work is performed on a held or accepted frame.
+// A provisional move can be deferred only after checking its sensitivity.
 void LowMachPressureDriver::Implementation::Border::defer_cap(
-    Implementation& driver, vented_detail::CoupledStep& step, double dt)
+    Implementation& driver, vented_detail::CoupledStep& step, double dt, bool linear)
 {
     const auto map = driver.mesh->owned_cell_map();
     const auto gauge = map->getLocalElement(closed.gauge);
@@ -607,14 +607,35 @@ void LowMachPressureDriver::Implementation::Border::defer_cap(
             frozen.continuity_rhs.assign(diagonal.size(), 0.);
             auto zero = Teuchos::rcp(new Pack::vector_type(map));
             std::vector<double> scratch(diagonal.size());
-            step.refresh_cap = [&driver, matrix = matrix, gauge, diagonal = std::move(diagonal),
+            const double ideal = linear ? closed.residuals.vented_volume_rate_defect * step.cap.fraction : 0.;
+            if (linear)
+            {
+                const auto first = driver.correction.owned_read_view();
+                for (size_t c = 0; c < scratch.size(); ++c)
+                    scratch[c] = first(c, 0);
+            }
+            step.refresh_cap = [&driver, linear, ideal, dt, matrix = matrix, gauge, diagonal = std::move(diagonal),
                                    indices = std::vector<Diagonal>(slots.begin(), slots.end()),
                                    frozen = std::move(frozen), coupling = gauge_coupling, row = gauge_row,
                                    options = options, single = single_cap_cell, zero = std::move(zero),
-                                   scratch = std::move(scratch)](CapResponse& cap) mutable
+                                   scratch = std::move(scratch)](
+                                   vented_detail::CoupledStep& frame, double represented) mutable
             {
-                cap.fraction = 0.;
+                auto& cap = frame.cap;
                 const auto& comm = *matrix->getRowMap()->getComm();
+                if (linear)
+                {
+                    // x + q*d solves the frozen cap problem at the first
+                    // tangent. Use the proposal directly if the nonlinear
+                    // response also resolves it at both displacements.
+                    const auto n = scratch.size();
+                    const vented_detail::PressurePredictor predictor{frame.response, frame.fixed_compliance,
+                        n ? frame.response.size() / n : 0, dt, frame.intervals, frame.pressure_tolerance};
+                    if (predictor.resolves_cap_move(
+                            comm, scratch, cap.pressure_per_rate, ideal, represented, options.tolerance))
+                        return;
+                }
+                cap.fraction = 0.;
                 driver.solver.notify_operator_values_changed();
                 Border system{frozen, matrix, *zero, coupling, row, indices, options, 0., single};
                 const auto error = SimpleFluid::detail::capture_local_failure(
@@ -780,7 +801,7 @@ std::optional<LowMachPressureDriver::Equation::Candidate> LowMachPressureDriver:
                 }
                 Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local, &refresh);
                 if (refresh)
-                    defer_cap(driver, step, dt);
+                    defer_cap(driver, step, dt, linear);
             }
             return recovered;
         }
