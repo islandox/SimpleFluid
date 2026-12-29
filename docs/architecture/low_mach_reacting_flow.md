@@ -176,7 +176,10 @@ To ensure stability at small time steps in dense mixtures, the mechanical pressu
 flux law, integrated target, and EOS susceptibility for each projection.
 Typed modes carry the required predictor, anchor, and reference flux fields
 for fixed-grid and moving-control-volume requests. Recovery evaluates the
-same flux law used for linear assembly.
+same flux law used for linear assembly. The pressure driver shares one
+private material-rate field between prediction and recovery. Each pass
+writes every owned face and synchronizes its own overlap. The closure
+retains the frozen face laws independently of that storage.
 
 `Reacting::LowMachPressureDriver` assembles fresh scalar rows and solves for
 the mechanical pressure increment. Its result reports the linearized and

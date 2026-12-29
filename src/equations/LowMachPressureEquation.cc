@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 
@@ -85,6 +86,12 @@ double LowMachPressureEquation::Closure::FaceLaw::material_flux(double phi, bool
 
 LowMachPressureEquation::Closure LowMachPressureEquation::close(
     const Input& input, const Mode& mode, double tolerance) const
+{
+    return close_impl(input, mode, tolerance, nullptr);
+}
+
+LowMachPressureEquation::Closure LowMachPressureEquation::close_impl(
+    const Input& input, const Mode& mode, double tolerance, FaceField* material_predictor) const
 {
     using LO = Pack::local_ordinal_type;
     using GO = Pack::global_ordinal_type;
@@ -331,10 +338,11 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
                                         "pressure-component constraints.");
     }
 
-    std::unique_ptr<FaceField> material_predictor;
+    std::optional<FaceField> temporary;
     if (closed.material)
     {
-        material_predictor = std::make_unique<FaceField>(d->mesh, 0.0, "predicted_phase_material_flux");
+        if (!material_predictor)
+            material_predictor = &temporary.emplace(d->mesh, "predicted_phase_material_flux", false);
         collective_detail::collective_local_validation(mesh, "Predicted material flux packets",
             [&]
             {
@@ -393,6 +401,13 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
 LowMachPressureEquation::Candidate LowMachPressureEquation::recover_candidate(
     const Closure& closed, const ScalarField& correction, const State& state, const RecoveryScratch& scratch) const
 {
+    return recover_impl(closed, correction, state, scratch, nullptr);
+}
+
+LowMachPressureEquation::Candidate LowMachPressureEquation::recover_impl(const Closure& closed,
+    const ScalarField& correction, const State& state, const RecoveryScratch& scratch,
+    FaceField* material_candidate) const
+{
     using LO = Pack::local_ordinal_type;
     const auto& mesh = *d->mesh;
     auto& candidate_flux = scratch.carrier_flux;
@@ -441,10 +456,11 @@ LowMachPressureEquation::Candidate LowMachPressureEquation::recover_candidate(
             }
         });
     candidate_flux.sync_ghosts();
-    std::unique_ptr<FaceField> material_candidate;
+    std::optional<FaceField> temporary;
     if (closed.material)
     {
-        material_candidate = std::make_unique<FaceField>(d->mesh, 0.0, "corrected_phase_material_flux");
+        if (!material_candidate)
+            material_candidate = &temporary.emplace(d->mesh, "corrected_phase_material_flux", false);
         collective_detail::collective_local_validation(mesh, "Corrected material flux packets",
             [&]
             {

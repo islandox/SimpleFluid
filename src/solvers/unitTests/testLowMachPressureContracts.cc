@@ -332,6 +332,30 @@ TEST(LowMachPressureContractsTest, RepeatedTwoPointProjectionRefreshesGroundingA
     fixture.nonunit_oracle(fixture.project(linear), 2.);
 }
 
+TEST(LowMachPressureContractsTest, MaterialRatesAreFreshAfterIncompatibleAndBareCarrierProjections)
+{
+    Fixture f;
+    f.nonunit_oracle(f.project(f.linear()), .5);
+    f.configure(2., -.25, .5);
+    const auto saved = f.snapshot();
+    // The predictor has already written all material faces when the
+    // closed solve discovers that both cells have a positive target.
+    std::ranges::fill(f.target, 1.);
+    EXPECT_THROW((void) f.project(f.linear()), std::runtime_error);
+    f.unchanged(saved);
+
+    f.configure(2., .2, .1);
+    f.reset_outputs();
+    const auto bare = f.project(Pressure::Closed{}, f.linear(), 1.e-11);
+    EXPECT_LE(bare.maximum_continuity_residual, 1.e-11);
+    for (const auto face : f.corrected.owned_face_ids())
+        if (!f.grid->is_geometry_exterior_face(face))
+            EXPECT_NEAR(f.corrected.value(face), f.orientation(face), 1.e-11);
+
+    f.reset_outputs();
+    f.nonunit_oracle(f.project(f.linear()), 2.);
+}
+
 TEST(LowMachPressureContractsTest, TwoPointProjectionAgreesOnRebuildWithDifferentDriverHistories)
 {
     Fixture f;

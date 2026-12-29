@@ -15,7 +15,7 @@ namespace SimpleFluid::FVM
 {
 class ALEControlVolumeState;
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType> class CellGradientCache;
-}
+} // namespace SimpleFluid::FVM
 
 namespace SimpleFluid::Reacting
 {
@@ -50,12 +50,14 @@ public:
         const ScalarField& density; ///< Actual mixture density with synchronized ghosts.
         double time_step;
         std::span<const double> integrated_volume_target; ///< Owned cell order, m3/s.
-        const FaceField& predictor_carrier_flux; ///< Absolute, owner-oriented m3/s.
+        const FaceField& predictor_carrier_flux;          ///< Absolute, owner-oriented m3/s.
         CellPressureGradient cell_gradient = CellPressureGradient::HomogeneousNeumann;
         std::optional<VentedCap> vented_cap = std::nullopt;
     };
 
-    struct Closed {};
+    struct Closed
+    {
+    };
     struct ClosedWithEos
     {
         std::span<const double> volume_susceptibility; ///< Owned chi=-dV/dp in m3/Pa.
@@ -106,7 +108,7 @@ public:
         double maximum_continuity_residual = 0; ///< Cell-integrated m3/s.
         double global_compatibility_residual = 0;
         double maximum_linearized_continuity_residual = 0; ///< Includes chi*delta_p/dt, integrated m3/s.
-        double continuity_scale = 0; ///< Original physical normalization, before EOS linearization.
+        double continuity_scale = 0;                 ///< Original physical normalization, before EOS linearization.
         double thermodynamic_pressure_increment = 0; ///< Removed uniform mechanical gauge; add this to p0.
         double vented_volume_rate_defect = 0;        ///< Trial-wide volume mode left to the height iteration, m3/s.
         double maximum_compatible_continuity_residual = 0; ///< Physical residual with the vented volume mode removed.
@@ -191,6 +193,12 @@ public:
 private:
     friend class LowMachPressureDriver;
     friend class LowMachMixtureSolver;
+    // The driver owns a private face field on these maps. Standalone
+    // closures and recovery retain call-local scratch.
+    SIMPLEFLUID_EQUATIONS_LOCAL Closure close_impl(
+        const Input& input, const Mode& mode, double tolerance, FaceField* material_predictor) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL Candidate recover_impl(const Closure& closed, const ScalarField& correction,
+        const State& state, const RecoveryScratch& scratch, FaceField* material_candidate) const;
     SIMPLEFLUID_LOCAL const FVM::CellGradientCache<Pack, Mesh>& gradient_cache() const noexcept;
     struct SIMPLEFLUID_EQUATIONS_LOCAL Implementation;
     std::unique_ptr<Implementation> d;

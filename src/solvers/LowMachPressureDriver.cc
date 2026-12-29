@@ -49,7 +49,7 @@ struct LowMachPressureDriver::Implementation
     Equation::ScalarField correction;
     Equation::VectorField gradient;
     Pack::vector_type pressure_rhs;
-    Equation::FaceField candidate_flux;
+    Equation::FaceField candidate_flux, material_flux;
     std::optional<Equation::ScalarField> nonlinear_correction;
     BelosLinearSolver<Equation::Pack> solver;
     OrthogonalAssembly orthogonal;
@@ -99,7 +99,8 @@ struct LowMachPressureDriver::Implementation
     explicit Implementation(SP<const Equation::Mesh> grid)
         : mesh(EquationValidation::require_non_null_mesh(std::move(grid), "LowMachPressureDriver")),
           correction(mesh, 0.0, "low_mach_pressure_correction"), gradient(mesh, "low_mach_pressure_gradient"),
-          pressure_rhs(mesh->owned_cell_map(), false), candidate_flux(mesh, 0., "candidate_low_mach_flux")
+          pressure_rhs(mesh->owned_cell_map(), false), candidate_flux(mesh, 0., "candidate_low_mach_flux"),
+          material_flux(mesh, "low_mach_material_flux", false)
     {
     }
 };
@@ -752,8 +753,8 @@ std::optional<LowMachPressureDriver::Equation::Candidate> LowMachPressureDriver:
         const auto failure = SimpleFluid::detail::capture_local_failure(
             [&]
             {
-                recovered.emplace(
-                    closed.equation->recover_candidate(closed, candidate, state, {flux, driver.gradient}));
+                recovered.emplace(closed.equation->recover_impl(
+                    closed, candidate, state, {flux, driver.gradient}, &driver.material_flux));
             });
         if (!SimpleFluid::detail::any_rank_failed(comm, failure))
         {
@@ -826,7 +827,9 @@ LowMachPressureDriver::Result LowMachPressureDriver::Implementation::project(con
     if (!uniform)
         collective_detail::require_uniform_linear_options(grid, options, "Pressure");
 
-    auto closed = equation.close(input, mode, tolerance);
+    // Each material pass overwrites every owned face, imports its own
+    // halo and consumes the result before the next pass starts.
+    auto closed = equation.close_impl(input, mode, tolerance, &material_flux);
     const auto nc = grid.num_owned_cells();
     Teuchos::RCP<Pack::matrix_type> matrix;
     const double volume_defect = closed.vented ? closed.residuals.global_compatibility_residual : 0.;
@@ -926,8 +929,9 @@ LowMachPressureDriver::Result LowMachPressureDriver::Implementation::project(con
     }
     if (!refined)
         correction.sync_ghosts();
-    const auto candidate = refined ? std::move(*refined)
-                                   : equation.recover_candidate(closed, correction, state, {candidate_flux, gradient});
+    const auto candidate =
+        refined ? std::move(*refined)
+                : equation.recover_impl(closed, correction, state, {candidate_flux, gradient}, &material_flux);
     static_cast<Equation::PhysicalResiduals&>(result) = candidate.residuals;
     {
         auto pressures = state.mechanical_pressure.owned_write_view();
