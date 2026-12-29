@@ -149,6 +149,7 @@ Solver::Trial ReactingMixtureCoupler::Implementation::run_flow_preview(double dt
     if (vented_surface)
     {
         const auto& controls = *options.vented_surface;
+        vented_detail::AcceptedSnapshot snapshot;
         vented_detail::HeightHistory heights;
         heights.axis = static_cast<size_t>(motion->options().axis);
         heights.bottom = motion->reference_geometry_edges()[heights.axis].front();
@@ -159,6 +160,7 @@ Solver::Trial ReactingMixtureCoupler::Implementation::run_flow_preview(double dt
                     controls.height_coupling == MixtureVentedSurfaceOptions::HeightCoupling::CoupledPicard
                 ? &heights
                 : nullptr};
+        boundary.snapshot = &snapshot;
         reacting_surface_detail::ReactingVentedSurface::StageFlow stage_flow;
         collective_detail::collective_local_validation(mesh, "Prepare vented flow preview callback",
             [&]

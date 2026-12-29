@@ -14,14 +14,17 @@ The `Reacting::LowMachMixtureSolver` framework provides a unified, conservative 
 the accepted state, controller leases, persistent numerical workspaces and
 publication. Each request constructs a private
 [`LowMachPreview`](../../src/solvers/details/LowMachPreview.cc). Its
-accepted snapshot and source identity live for one preview. The accepted
-generation changes only on publication or explicit invalidation. Creating
-another preview leaves an earlier compatible trial committable.
-All ranks agree on the local copies of solver options and accepted state
-before provider metadata exchange or changes to trial fields. The same
-failure boundary covers each corrector snapshot before pressure anchoring
-and transport. A throwing callback copy on an empty owner therefore rejects
-the preview before any source evaluation.
+source identity belongs to one flow preview. A vented controller takes
+one accepted snapshot for its height search. Each height verifies its
+generation, revision and time and builds independent trial inventories.
+The accepted generation changes only on publication or explicit
+invalidation. Creating another preview leaves an earlier compatible
+trial committable. All ranks agree on fresh local copies of solver
+options and the accepted snapshot before provider metadata exchange or
+changes to trial fields. The same failure boundary covers each corrector
+snapshot before pressure anchoring and transport. A throwing callback
+copy on an empty owner therefore rejects the preview before any source
+evaluation.
 
 Each corrector starts from the accepted inventory. `CorrectorHistory` keeps
 the previous thermodynamic guess, transport and source comparisons, and

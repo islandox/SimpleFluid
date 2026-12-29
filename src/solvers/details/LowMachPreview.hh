@@ -10,6 +10,7 @@
 #include "solvers/details/LowMachQbmmCapillaryRecovery.hh"
 #include "solvers/details/LowMachQbmmKineticTransport.hh"
 #include "solvers/details/LowMachQbmmState.hh"
+#include "solvers/details/LowMachVentedSurface.hh"
 #include "solvers/details/LowMachViscousMomentum.hh"
 
 #include <array>
@@ -89,7 +90,9 @@ private:
     SourceStageMetadata stage;
     std::optional<Options> source_options;
     int maximum_source_evaluations = 0;
-    State accepted;
+    vented_detail::AcceptedSnapshot local_snapshot;
+    vented_detail::AcceptedSnapshot& snapshot = vented && vented->snapshot ? *vented->snapshot : local_snapshot;
+    const State& accepted = snapshot.state;
     std::optional<size_t> column_axis;
     const decltype(Options::qbmm_families)& qbmm_families = d->options.qbmm_families;
     const bool use_multi_rhs_transport = d->options.use_multi_rhs_transport;

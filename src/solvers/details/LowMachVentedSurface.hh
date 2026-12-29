@@ -8,6 +8,7 @@
 #include "utils/CompensatedSum.hh"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <optional>
@@ -180,6 +181,14 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
         return std::clamp(elevation + correction / area, lower, upper) != elevation;
     }
 };
+
+/** Inventory shared by the synchronous height trials of one controller preview. */
+struct SIMPLEFLUID_SOLVERS_LOCAL AcceptedSnapshot
+{
+    Flow::State state;
+    std::optional<std::uint64_t> generation; ///< An empty owner also has an initialized snapshot.
+};
+
 struct SIMPLEFLUID_SOLVERS_LOCAL HeightHistory;
 struct SIMPLEFLUID_SOLVERS_LOCAL Boundary
 {
@@ -189,6 +198,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Boundary
     EqmomEscapePolicy escape_policy = EqmomEscapePolicy::CapillaryFree;
     HeightHistory* heights = nullptr; ///< Borrowed from this controller preview only.
     CoupledStep* coupled = nullptr;
+    AcceptedSnapshot* snapshot = nullptr; ///< Borrowed for the duration of this height search.
 
     [[nodiscard]] bool cap(LO face) const { return cap_faces[static_cast<size_t>(face)] != 0; }
 };

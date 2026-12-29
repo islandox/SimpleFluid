@@ -174,10 +174,18 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::validate_inputs()
                 const double volume = ale ? ale->old_cell_volumes()[c] : mesh.cell_volume(static_cast<LO>(c));
                 qbmm_native_law_detail::validate_transport_gates(d->options, d->accepted.cells[c], volume, dt);
             }
-            // A user functor copy can throw even on a rank with no cells. Complete both snapshots
-            // before provider agreement or any mutable field preparation can begin.
+            // A user functor copy can throw even on an empty owner. Take a fresh
+            // copy for each frame before provider agreement or field changes.
             source_options.emplace(d->options);
-            accepted = d->accepted;
+            if (!snapshot.generation)
+            {
+                snapshot.state = d->accepted;
+                snapshot.generation = d->trial_nonce;
+            }
+            else
+                check(*snapshot.generation == d->trial_nonce && accepted.revision == d->accepted.revision &&
+                          accepted.time == d->accepted.time,
+                    "Accepted low-Mach inventory changed during a height search.");
         });
     collective_detail::require_uniform_value(mesh, int(bool(provider)), "Collective source-stage selection");
 }
