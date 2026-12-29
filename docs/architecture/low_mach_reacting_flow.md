@@ -387,6 +387,11 @@ Capillary transport retains its separate volume recovery.
 - **Upwind Transport:** Uses backward Euler and first-order upwind schemes, ensuring monotonicity and preventing negative species/count values in the presence of tiny physical arrivals.
 - **Consistency Checks:** Before accepting transported values, the system performs a local extensive balance check. If a cell fails local inventory balance due to numerical roundoff or flux misalignment, a synchronized upwind sweep is performed to restore consistency within the allocated iteration budget.
 - **Drift Handling:** For multi-phase flows with prescribed slip/drift, physical momentum ($P = M \cdot u + \sum m_k w_k$) is accounted for explicitly, removing drift impulses from the velocity equation and restoring them into the physical ledger to maintain conservation.
+  The solver records each directional face packet. It constructs the
+  counterflow field and the three-component drift field independently
+  when any rank has a nonzero contribution. Escaping gas at the vent
+  contributes its separate donor impulse. Equal opposing streams can
+  require both fields even when the net mass flux is zero.
 
 ### EQMOM restart and migration
 

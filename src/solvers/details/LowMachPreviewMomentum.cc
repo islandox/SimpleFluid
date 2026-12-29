@@ -44,7 +44,7 @@ using low_mach_detail::stored_drift_momentum;
 
 namespace
 {
-using FaceReadView = decltype(std::declval<const low_mach_detail::FaceField&>().local_read_view());
+using DriftReadView = decltype(std::declval<const LowMachMixtureSolver::Traits::vector_face_type&>().local_read_view());
 using VectorReadView = decltype(std::declval<const low_mach_detail::VectorField&>().local_read_view());
 } // namespace
 
@@ -54,10 +54,6 @@ LowMachMixtureSolver::Implementation::LowMachPreview::MomentumState::MomentumSta
           preview.anchored_transport ? "explicit_anchored_material_rate" : "phase_slip_material_volume"),
       carrier_fraction(preview.d->mesh, 0.0, "phase_upwind_carrier_fraction")
 {
-    if (preview.directional_momentum)
-        bidirectional.emplace(preview.d->mesh, 0.0, "opposing_carrier_mass_rates");
-    for (auto& field : drift_momentum)
-        field = std::make_unique<FaceField>(preview.d->mesh, 0.0, "phase_slip_momentum_flux");
 }
 
 struct LowMachMixtureSolver::Implementation::LowMachPreview::FaceBalance
@@ -103,8 +99,6 @@ struct LowMachMixtureSolver::Implementation::LowMachPreview::MomentumPacketViews
     using View = decltype(std::declval<FaceField&>().owned_write_view());
 
     View mass, pressure_rate, fraction;
-    std::array<View, 3> drift;
-    std::optional<View> bidirectional;
 };
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_momentum_packets(
@@ -122,11 +116,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_momentum_pac
                 return;
             const MomentumPacketViews output{.mass = d->mass_flux.owned_write_view(),
                 .pressure_rate = momentum.material_pressure_rate.owned_write_view(),
-                .fraction = momentum.carrier_fraction.owned_write_view(),
-                .drift = {momentum.drift_momentum[0]->owned_write_view(),
-                    momentum.drift_momentum[1]->owned_write_view(), momentum.drift_momentum[2]->owned_write_view()},
-                .bidirectional =
-                    momentum.bidirectional ? std::optional{momentum.bidirectional->owned_write_view()} : std::nullopt};
+                .fraction = momentum.carrier_fraction.owned_write_view()};
             for (size_t f = 0; f < num_faces; ++f)
             {
                 const LO face = static_cast<LO>(f);
@@ -155,15 +145,13 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_momentum_pac
                             current, drifts[a], totals, a, f, owner, neighbor, relative_carrier, duration);
                 }
                 finish_face_momentum(output, totals, f, relative_carrier, duration);
+                momentum.has_counterflow |= receipt.symmetric_mass_flux != 0.;
+                momentum.has_drift |= !(vented && vented->cap(face)) && receipt.drift_momentum_flux != Vector{};
             }
         });
     d->mass_flux.sync_ghosts();
-    if (momentum.bidirectional)
-        momentum.bidirectional->sync_ghosts();
     momentum.material_pressure_rate.sync_ghosts();
     momentum.carrier_fraction.sync_ghosts();
-    for (auto& field : momentum.drift_momentum)
-        field->sync_ghosts();
 }
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::add_phase_momentum(const CorrectorState& current,
@@ -255,13 +243,12 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::finish_face_momentum(
     receipt.material_volume_flux = rate(totals.material_volume);
     receipt.forward_mass_flux = rate(totals.forward_mass);
     receipt.backward_mass_flux = 0. - rate(totals.backward_mass);
-    if (output.bidirectional)
+    if (directional_momentum)
     {
         receipt.symmetric_mass_flux = std::min(receipt.forward_mass_flux, receipt.backward_mass_flux);
         check(std::isfinite(receipt.forward_mass_flux) && std::isfinite(receipt.backward_mass_flux) &&
                   receipt.symmetric_mass_flux >= 0,
             "Directional carrier mass rates must be finite nonnegative magnitudes.");
-        (*output.bidirectional)(row, 0) = receipt.symmetric_mass_flux;
     }
     Vector drift_flux{};
     for (size_t axis = 0; axis < 3; ++axis)
@@ -294,11 +281,50 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::finish_face_momentum(
     output.pressure_rate(row, 0) = pressure_input;
     output.fraction(row, 0) = receipt.theta;
     for (size_t component = 0; component < 3; ++component)
-    {
         check(std::isfinite(drift_flux.component(component)), "Phase physical drift-momentum flux overflow.");
-        output.drift[component](row, 0) = vented && vented->cap(face) ? 0. : drift_flux.component(component);
-    }
     receipt.drift_momentum_flux = drift_flux;
+}
+
+// Keep the directional receipts on every face. Only their nonzero
+// contributions to the momentum operator and force require a halo.
+void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_directional_fields(
+    MomentumState& momentum, bool counterflow, bool drift) const
+{
+    if (!counterflow && !drift)
+        return;
+    if (counterflow)
+        momentum.bidirectional.emplace(d->mesh, "opposing_carrier_mass_rates", false);
+    if (drift)
+        momentum.drift_momentum.emplace(d->mesh, "phase_slip_momentum_flux", false);
+    collective_detail::collective_local_validation(mesh, "Directional momentum fields",
+        [&]
+        {
+            if (last_phase_transport.empty())
+                return;
+            using Rates = decltype(d->mass_flux.owned_write_view());
+            using Drift = decltype(momentum.drift_momentum->owned_write_view());
+            auto rates = counterflow ? momentum.bidirectional->owned_write_view() : Rates{};
+            auto vectors = drift ? momentum.drift_momentum->owned_write_view() : Drift{};
+            for (size_t f = 0; f < last_phase_transport.size(); ++f)
+            {
+                const auto face = static_cast<LO>(f);
+                const auto row = d->mass_flux.owned_row(face);
+                const auto& receipt = last_phase_transport[f];
+                if (counterflow)
+                    rates(row, 0) = receipt.symmetric_mass_flux;
+                if (drift)
+                {
+                    // Escaping gas carries its own donor impulse at the cap.
+                    const auto value = vented && vented->cap(face) ? Vector{} : receipt.drift_momentum_flux;
+                    for (size_t axis = 0; axis < 3; ++axis)
+                        vectors(row, axis) = value.component(axis);
+                }
+            }
+        });
+    if (counterflow)
+        momentum.bidirectional->sync_ghosts();
+    if (drift)
+        momentum.drift_momentum->sync_ghosts();
 }
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
@@ -473,11 +499,12 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
     // convergence. Reduce them alongside this corrector's EOS totals.
     const std::array local{current.local_caloric_transport, current.local_energy_transport, local_liquid_volume.value(),
         local_gas_volume.value(), local_work, local_eqmom_reservoir_energy.value(), local_work_magnitude,
-        local_roundoff, local_raw_roundoff};
+        local_roundoff, local_raw_roundoff, double(momentum.has_counterflow), double(momentum.has_drift)};
     std::array<double, local.size()> global{};
     Teuchos::reduceAll(
         *mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, int(local.size()), local.data(), global.data());
-    const auto [caloric, energy, liquid, gas, work, reservoir, magnitude, roundoff, raw] = global;
+    const auto [caloric, energy, liquid, gas, work, reservoir, magnitude, roundoff, raw, counterflow, drift] = global;
+    prepare_directional_fields(momentum, counterflow != 0., drift != 0.);
     caloric_transport_magnitude = caloric;
     energy_transport_operand_magnitude = energy;
     if (vented)
@@ -604,7 +631,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_pressure_grad
 struct LowMachMixtureSolver::Implementation::LowMachPreview::MomentumForceViews
 {
     VectorReadView pressure_gradient;
-    std::array<FaceReadView, 3> drift_momentum;
+    DriftReadView drift_momentum;
 };
 
 auto LowMachMixtureSolver::Implementation::LowMachPreview::momentum_force(
@@ -650,13 +677,14 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::momentum_force(
             impulse[axis] += sources[cell].momentum.component(axis);
         add_product(impulse[axis], -fields.pressure_gradient(cell, axis), storage);
     }
-    for (const auto face : mesh.faces(cell))
-    {
-        CHECK_BOUNDS(face, 0, static_cast<std::ptrdiff_t>(mesh.num_faces()));
-        const double oriented_dt = mesh.owner_cell(face) == cell ? -dt : dt;
-        for (size_t axis = 0; axis < impulse.size(); ++axis)
-            add_product(impulse[axis], fields.drift_momentum[axis](face, 0), oriented_dt);
-    }
+    if (fields.drift_momentum.extent(0))
+        for (const auto face : mesh.faces(cell))
+        {
+            CHECK_BOUNDS(face, 0, static_cast<std::ptrdiff_t>(mesh.num_faces()));
+            const double oriented_dt = mesh.owner_cell(face) == cell ? -dt : dt;
+            for (size_t axis = 0; axis < impulse.size(); ++axis)
+                add_product(impulse[axis], fields.drift_momentum(face, axis), oriented_dt);
+        }
     Vector force_density{};
     for (size_t axis = 0; axis < impulse.size(); ++axis)
         force_density.component(axis) = impulse[axis].value() / storage;
@@ -698,8 +726,8 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::solve_momentum(Moment
                 if (!force_inputs.views)
                 {
                     const auto& drift = force_inputs.momentum.drift_momentum;
-                    force_inputs.views.emplace(MomentumForceViews{d->pressure_gradient.local_read_view(),
-                        {drift[0]->local_read_view(), drift[1]->local_read_view(), drift[2]->local_read_view()}});
+                    force_inputs.views.emplace(MomentumForceViews{
+                        d->pressure_gradient.local_read_view(), drift ? drift->local_read_view() : DriftReadView{}});
                 }
                 return momentum_force(*force_inputs.views, cell);
             },

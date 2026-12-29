@@ -154,7 +154,8 @@ private:
         std::vector<double> target, volume_susceptibility;
         FaceField material_pressure_rate, carrier_fraction;
         std::optional<FaceField> bidirectional;
-        std::array<std::unique_ptr<FaceField>, 3> drift_momentum;
+        std::optional<Traits::vector_face_type> drift_momentum;
+        bool has_counterflow = false, has_drift = false;
         double occupancy = 0., compatible_occupancy = 0.;
         double carrier_volume_change = 0.; ///< Largest projected storage or face-volume change relative to cell size.
     };
@@ -242,6 +243,7 @@ private:
         size_t f, LO owner, LO neighbor, double relative_carrier, double duration);
     void finish_face_momentum(
         const MomentumPacketViews& output, FaceBalance& totals, size_t f, double relative_carrier, double duration);
+    void prepare_directional_fields(MomentumState& momentum, bool counterflow, bool drift) const;
     void recover_properties(const CorrectorState& current, PressureClosure& closure, MomentumState& momentum);
     void update_viscosity(const PressureClosure& closure);
     void prepare_pressure_gradient(const MomentumState& momentum, bool body_forced);
