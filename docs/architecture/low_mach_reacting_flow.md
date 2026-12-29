@@ -44,6 +44,13 @@ numerical preconditioner on refresh. The next projection rebuilds the
 mobility coefficients and numerical solver factors while reusing
 compatible storage and the map-bound MueLu configuration.
 
+Each unbound carrier group can retain its upwind matrix graph and RHS
+storage. All interior neighbors occur in this zero-diffusion graph even
+when the local rate vanishes or reverses. A change in layout, maps or
+group width on any rank discards the cached storage collectively. Each
+assembly refreshes all coefficients, old inventories and right-hand sides
+and invalidates the previous numeric preconditioner.
+
 | Phase | Implementation and ownership |
 |---|---|
 | Transport | [Material transport](../../src/solvers/details/LowMachPreviewTransport.cc) constructs slip fluxes, transports phase inventories and captures the pre-source receipts. [Carrier transport](../../src/solvers/details/LowMachCarrierTransport.cc) owns grouping, solves and inventory recovery. |

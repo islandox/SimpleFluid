@@ -386,14 +386,26 @@ auto LowMachMixtureSolver::Implementation::UnboundCarrierTransport::pack_group(c
     const std::size_t ncols = group.plan_column_indices.size();
     const auto old_volume = [&](std::size_t c)
     { return ale ? ale->old_cell_volumes()[c] : mesh.cell_volume(static_cast<LO>(c)); };
-    std::vector<double> local_max_abs(ncols, 0.0);
-    std::vector<double> global_max_abs(ncols, 0.0);
-
+    std::vector<double> local_max_abs, global_max_abs;
     const auto pack_start = std::chrono::steady_clock::now();
     auto& buffer_mv = solver.carrier_buffers[columns.group_index].ensure(mesh.owned_cell_map(), ncols);
     collective_detail::collective_local_validation(mesh, "Accepted low-Mach batched transport concentration",
         [&]
         {
+            check(ncols < static_cast<std::size_t>(std::numeric_limits<int>::max()),
+                "Carrier column count exceeds the collective range.");
+            // Zero diffusion and upwind transport include every interior
+            // neighbor for either sign of the flux. Agree any layout miss
+            // together with column activity before entering assembly.
+            if (columns.group_index == 0)
+                solver.carrier_assemblies.resize(plan.operator_groups.size());
+            const auto& cached = solver.carrier_assemblies[columns.group_index];
+            local_max_abs.resize(ncols + 1);
+            global_max_abs.resize(ncols + 1);
+            local_max_abs.back() = cached.matrix.is_null() || cached.layout != mesh.topology().layout_generation() ||
+                                   cached.matrix->getRowMap().getRawPtr() != mesh.owned_cell_map().getRawPtr() ||
+                                   cached.matrix->getColMap().getRawPtr() != mesh.overlap_cell_map().getRawPtr() ||
+                                   cached.rhs.is_null() || cached.rhs->getNumVectors() != ncols;
             for (std::size_t k = 0; k < ncols; ++k)
             {
                 const auto& col_meta = plan.columns[group.plan_column_indices[k]];
@@ -445,8 +457,10 @@ auto LowMachMixtureSolver::Implementation::UnboundCarrierTransport::pack_group(c
                 }
             }
         });
-    Teuchos::reduceAll(
-        *comm, Teuchos::REDUCE_MAX, static_cast<int>(ncols), local_max_abs.data(), global_max_abs.data());
+    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, static_cast<int>(local_max_abs.size()), local_max_abs.data(),
+        global_max_abs.data());
+    if (global_max_abs.back() != 0.)
+        solver.carrier_assemblies[columns.group_index] = {};
     for (std::size_t k = 0; k < ncols; ++k)
     {
         columns.active[k] = global_max_abs[k] > 0.0;
@@ -473,16 +487,37 @@ LowMachMixtureSolver::Implementation::UnboundCarrierTransport::assemble_group(
     }
 
     const auto asm_start = std::chrono::steady_clock::now();
-    auto system = Factory::assemble_multi_column(typename Factory::MultiColumnWeightedTerms{.time_step = dt,
-                                                     .face_fluxes = *phase_fluxes[columns.phase],
-                                                     .coefficients = {solver.unit, solver.unit, solver.zero},
-                                                     .columns = std::move(inputs)},
-        typename Factory::MultiColumnWeightedBoundary{
-            .condition = [](int, std::size_t) { return BoundaryCondition{BoundaryConditionType::Neumann, 0}; }},
-        typename Factory::WeightedScalarOptions{.discretization = {.time = FVM::ScalarTimeScheme::BackwardEuler,
-                                                    .convection = FVM::ScalarConvectionScheme::Upwind},
-            .correction = {FVM::NonOrthogonalTreatment::Implicit, nullptr}},
-        typename Factory::MultiColumnWeightedContext{.geometry_cache = &solver.momentum_driver.d_geometry, .ale = ale});
+    auto& cached = solver.carrier_assemblies[columns.group_index];
+    // Reassemble every coefficient and RHS. Drop any numeric preconditioner
+    // before overwriting matrix storage from the preceding solve.
+    solver.transport_solver.notify_operator_values_changed();
+    FVM::MultiColumnTransportSystem<Pack> system;
+    try
+    {
+        system = Factory::assemble_multi_column(typename Factory::MultiColumnWeightedTerms{.time_step = dt,
+                                                    .face_fluxes = *phase_fluxes[columns.phase],
+                                                    .coefficients = {solver.unit, solver.unit, solver.zero},
+                                                    .columns = std::move(inputs)},
+            typename Factory::MultiColumnWeightedBoundary{
+                .condition = [](int, std::size_t) { return BoundaryCondition{BoundaryConditionType::Neumann, 0}; }},
+            typename Factory::WeightedScalarOptions{.discretization = {.time = FVM::ScalarTimeScheme::BackwardEuler,
+                                                        .convection = FVM::ScalarConvectionScheme::Upwind},
+                .correction = {FVM::NonOrthogonalTreatment::Implicit, nullptr}},
+            typename Factory::MultiColumnWeightedContext{.cached_matrix = cached.matrix,
+                .geometry_cache = &solver.momentum_driver.d_geometry,
+                .ale = ale,
+                .symbolic_plan = &cached.plan,
+                .cached_rhs = cached.rhs});
+        cached.layout = solver.mesh->topology().layout_generation();
+        cached.matrix = system.matrix;
+        cached.rhs = system.rhs;
+    }
+    catch (...)
+    {
+        // Interrupted fill must never become the next corrector's input.
+        cached = {};
+        throw;
+    }
     multi_diag.matrix_assembly_seconds +=
         std::chrono::duration<double>(std::chrono::steady_clock::now() - asm_start).count();
     ++multi_diag.matrix_assemblies;
@@ -492,7 +527,6 @@ LowMachMixtureSolver::Implementation::UnboundCarrierTransport::assemble_group(
 LinearSolveStatistics LowMachMixtureSolver::Implementation::UnboundCarrierTransport::solve_group(
     const FVM::MultiColumnTransportSystem<Pack>& system, MultiVector& buffer_mv, const std::vector<bool>& active)
 {
-    solver.transport_solver.notify_operator_values_changed();
     MultiRhsSolveOptions multi_opts;
     multi_opts.solver = solver.carrier_transport_linear;
     multi_opts.active_columns = active;

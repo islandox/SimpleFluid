@@ -214,6 +214,14 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     std::vector<transport_consistency_detail::BatchedWorkspace> transport_workspaces;
     std::vector<transport_consistency_detail::BatchedWorkspace> qbmm_block_workspaces;
     std::vector<FVM::CarrierMultiVectorBuffer<Pack>> carrier_buffers;
+    struct CarrierAssembly
+    {
+        Teuchos::RCP<Pack::matrix_type> matrix;
+        Teuchos::RCP<Pack::multi_vector_type> rhs;
+        FVM::detail::StoredTransportSymbolicPlan<Pack> plan;
+        std::uint64_t layout = 0;
+    };
+    std::vector<CarrierAssembly> carrier_assemblies;
     VariableDensityMomentumEquation<Pack, Mesh> momentum;
     VariableDensityMomentumDriver<Pack, Mesh> momentum_driver;
     std::optional<LowMachPressureEquation> pressure;

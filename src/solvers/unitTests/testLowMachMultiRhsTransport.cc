@@ -31,21 +31,18 @@ using LO = Flow::Pack::local_ordinal_type;
 
 constexpr double gas_constant = 8.31446261815324;
 
-testing::Environment* const environment =
-    testing::AddGlobalTestEnvironment(new utils_test::KokkosEnvironment);
+testing::Environment* const environment = testing::AddGlobalTestEnvironment(new utils_test::KokkosEnvironment);
 
 SP<Flow::Mesh> make_mesh_1d(ArrReal z_nodes)
 {
     Flow::Mesh::DistributionOptions distribution;
     distribution.allow_empty_partitions = true;
-    return std::make_shared<Flow::Mesh>(
-        std::make_shared<Meshes::OrthogonalCartesian3D>(
-            Vec3D<ArrReal>{ArrReal{0.0, 1.0}, ArrReal{0.0, 1.0}, std::move(z_nodes)}),
+    return std::make_shared<Flow::Mesh>(std::make_shared<Meshes::OrthogonalCartesian3D>(
+                                            Vec3D<ArrReal>{ArrReal{0.0, 1.0}, ArrReal{0.0, 1.0}, std::move(z_nodes)}),
         distribution);
 }
 
-void expect_state_and_snapshot_near(
-    const Flow::Trial& expected, const Flow::Trial& actual, double tol)
+void expect_state_and_snapshot_near(const Flow::Trial& expected, const Flow::Trial& actual, double tol)
 {
     double local_max_mech_pressure = 0.0;
     for (const auto& cell : expected.state().cells)
@@ -53,8 +50,7 @@ void expect_state_and_snapshot_near(
         local_max_mech_pressure = std::max(local_max_mech_pressure, std::abs(cell.mechanical_pressure));
     }
     double global_max_mech_pressure = 0.0;
-    Teuchos::reduceAll(
-        *Teuchos::DefaultComm<int>::getComm(), Teuchos::REDUCE_MAX, 1, &local_max_mech_pressure,
+    Teuchos::reduceAll(*Teuchos::DefaultComm<int>::getComm(), Teuchos::REDUCE_MAX, 1, &local_max_mech_pressure,
         &global_max_mech_pressure);
     const double mech_pressure_scale = std::max(1.0, global_max_mech_pressure);
 
@@ -77,8 +73,7 @@ void expect_state_and_snapshot_near(
         {
             const auto& ep = ec.phases[a];
             const auto& ap = ac.phases[a];
-            EXPECT_NEAR(ap.internal_energy, ep.internal_energy,
-                tol * std::max(1.0, std::abs(ep.internal_energy)));
+            EXPECT_NEAR(ap.internal_energy, ep.internal_energy, tol * std::max(1.0, std::abs(ep.internal_energy)));
             EXPECT_NEAR(ap.temperature, ep.temperature, tol * std::max(1.0, std::abs(ep.temperature)));
             ASSERT_EQ(ap.moles.size(), ep.moles.size());
             for (std::size_t s = 0; s < ep.moles.size(); ++s)
@@ -88,8 +83,8 @@ void expect_state_and_snapshot_near(
             if (ec.phase_numbers[a].has_value())
             {
                 ASSERT_TRUE(ac.phase_numbers[a].has_value());
-                EXPECT_NEAR(*ac.phase_numbers[a], *ec.phase_numbers[a],
-                    tol * std::max(1.0, std::abs(*ec.phase_numbers[a])));
+                EXPECT_NEAR(
+                    *ac.phase_numbers[a], *ec.phase_numbers[a], tol * std::max(1.0, std::abs(*ec.phase_numbers[a])));
             }
             else
             {
@@ -109,8 +104,7 @@ void expect_state_and_snapshot_near(
         {
             const auto& ei = esnap.cells[c].phases[a];
             const auto& ai = asnap.cells[c].phases[a];
-            EXPECT_NEAR(ai.internal_energy, ei.internal_energy,
-                tol * std::max(1.0, std::abs(ei.internal_energy)));
+            EXPECT_NEAR(ai.internal_energy, ei.internal_energy, tol * std::max(1.0, std::abs(ei.internal_energy)));
             EXPECT_NEAR(ai.advected_material_volume, ei.advected_material_volume, tol);
             ASSERT_EQ(ai.moles.size(), ei.moles.size());
             for (std::size_t s = 0; s < ei.moles.size(); ++s)
@@ -120,8 +114,8 @@ void expect_state_and_snapshot_near(
             if (ei.population_number.has_value())
             {
                 ASSERT_TRUE(ai.population_number.has_value());
-                EXPECT_NEAR(*ai.population_number, *ei.population_number,
-                    tol * std::max(1.0, std::abs(*ei.population_number)));
+                EXPECT_NEAR(
+                    *ai.population_number, *ei.population_number, tol * std::max(1.0, std::abs(*ei.population_number)));
             }
         }
     }
@@ -142,21 +136,16 @@ struct MultiCarrierFixture
     Flow::Options options;
     Flow::State initial;
 
-    explicit MultiCarrierFixture(
-        ArrReal z_nodes = {0.0, 0.25, 0.5, 0.75, 1.0},
-        double energy_reference_shift = 1.0e6)
+    explicit MultiCarrierFixture(ArrReal z_nodes = {0.0, 0.25, 0.5, 0.75, 1.0}, double energy_reference_shift = 1.0e6)
         : mesh(make_mesh_1d(std::move(z_nodes)))
     {
         const std::vector roles{R::SpeciesPhase::Liquid, R::SpeciesPhase::Resolved, R::SpeciesPhase::Dispersed};
         catalog = std::make_shared<const R::SpeciesCatalog>(std::vector<R::SpeciesDefinition>{
-            {101, "vapor", 0.02, {{"A", 1}}, roles},
-            {202, "inert", 0.04, {{"B", 1}}, roles}});
-        liquid = R::make_linear_compressible_mixture_liquid(
-            catalog, {250, 600, 10000, 2000000},
-            [](std::span<const double>)
-            { return R::LinearCompressibleMixtureLiquid{300, 100000, 1000, 4000, 0, 5e-9, 1e6, 0, 0}; });
-        gas = R::make_ideal_gas_mixture(
-            catalog,
+            {101, "vapor", 0.02, {{"A", 1}}, roles}, {202, "inert", 0.04, {{"B", 1}}, roles}});
+        liquid =
+            R::make_linear_compressible_mixture_liquid(catalog, {250, 600, 10000, 2000000}, [](std::span<const double>)
+                { return R::LinearCompressibleMixtureLiquid{300, 100000, 1000, 4000, 0, 5e-9, 1e6, 0, 0}; });
+        gas = R::make_ideal_gas_mixture(catalog,
             {{20, 300, 6000 + energy_reference_shift}, {20, 300, 6000 + energy_reference_shift}},
             {250, 600, 10000, 2000000});
 
@@ -165,9 +154,7 @@ struct MultiCarrierFixture
         options.linear.tolerance = 1e-12;
         options.linear.preconditioner = LinearPreconditioner::None;
         options.thermal_mode = R::PhaseThermalMode::SeparatePhaseTemperatures;
-        options.phase_roles = {
-            {Flow::PhaseRole::BulkLiquid, "liquid"},
-            {Flow::PhaseRole::BulkGas, "bulk_gas"},
+        options.phase_roles = {{Flow::PhaseRole::BulkLiquid, "liquid"}, {Flow::PhaseRole::BulkGas, "bulk_gas"},
             {Flow::PhaseRole::DispersedGas, "micro"}};
 
         initial.thermodynamic_pressure = 100000;
@@ -180,17 +167,14 @@ struct MultiCarrierFixture
             const double bulk_moles = 100000 * 0.15 * vol / (gas_constant * 300.0);
             const double micro_moles = 100000 * 0.15 * vol / (gas_constant * 300.0);
             const double frac = z < 0.5 ? 0.75 : 0.25;
-            initial.cells[c].phases = {
-                {liquid, {liquid_mass / 0.02, 0.0}, 100000, liquid_mass * 1e6, 300.0},
+            initial.cells[c].phases = {{liquid, {liquid_mass / 0.02, 0.0}, 100000, liquid_mass * 1e6, 300.0},
                 {gas, {frac * bulk_moles, (1.0 - frac) * bulk_moles}, 100000,
                     (6000.0 + energy_reference_shift) * bulk_moles, 300.0},
                 {gas, {(1.0 - frac) * micro_moles, frac * micro_moles}, 100000,
                     (6000.0 + energy_reference_shift) * micro_moles, 300.0}};
             initial.cells[c].phase_numbers = {std::nullopt, std::nullopt, 25.0 * micro_moles};
             const bool internal_cell = z > 0.25 && z < 0.75;
-            initial.cells[c].drift_velocity = {
-                Flow::Vector{0, 0, 0.0},
-                Flow::Vector{0, 0, internal_cell ? 0.08 : 0.0},
+            initial.cells[c].drift_velocity = {Flow::Vector{0, 0, 0.0}, Flow::Vector{0, 0, internal_cell ? 0.08 : 0.0},
                 Flow::Vector{0, 0, internal_cell ? -0.06 : 0.0}};
         }
     }
@@ -369,24 +353,16 @@ TEST(LowMachMultiRhsTransportTest, RejectsCarrierIdentitiesThatCollideAfterDefau
 
     // A generated default must not alias an explicit identity from another phase.
     auto liquid_defaults = f.options;
-    liquid_defaults.phase_roles = {
-        {Flow::PhaseRole::BulkLiquid, ""},
-        {Flow::PhaseRole::BulkLiquid, "liquid_0"}};
-    EXPECT_THROW(
-        (Flow(f.mesh, {f.liquid, f.liquid}, liquid_defaults)), std::invalid_argument);
+    liquid_defaults.phase_roles = {{Flow::PhaseRole::BulkLiquid, ""}, {Flow::PhaseRole::BulkLiquid, "liquid_0"}};
+    EXPECT_THROW((Flow(f.mesh, {f.liquid, f.liquid}, liquid_defaults)), std::invalid_argument);
 
     auto gas_defaults = f.options;
-    gas_defaults.phase_roles = {
-        {Flow::PhaseRole::BulkGas, ""},
-        {Flow::PhaseRole::BulkGas, "bulk_gas_0"}};
-    EXPECT_THROW(
-        (Flow(f.mesh, {f.gas, f.gas}, gas_defaults)), std::invalid_argument);
+    gas_defaults.phase_roles = {{Flow::PhaseRole::BulkGas, ""}, {Flow::PhaseRole::BulkGas, "bulk_gas_0"}};
+    EXPECT_THROW((Flow(f.mesh, {f.gas, f.gas}, gas_defaults)), std::invalid_argument);
 
     // Distinct generated defaults remain valid carrier identities.
     auto distinct_defaults = f.options;
-    distinct_defaults.phase_roles = {
-        {Flow::PhaseRole::BulkLiquid, ""},
-        {Flow::PhaseRole::BulkGas, ""}};
+    distinct_defaults.phase_roles = {{Flow::PhaseRole::BulkLiquid, ""}, {Flow::PhaseRole::BulkGas, ""}};
     EXPECT_NO_THROW((Flow(f.mesh, {f.liquid, f.gas}, distinct_defaults)));
 }
 
@@ -490,6 +466,14 @@ TEST(LowMachMultiRhsTransportTest, ScalarVsMultiRhsExactParityFixedAndALE)
         expect_transported_mass_rates(mesh_s, scalar_ale);
         expect_transported_mass_rates(mesh_m, multi_ale);
         EXPECT_EQ(multi_ale.diagnostics().transport_multi_rhs.operator_groups, 3U);
+
+        // Reverse the cap motion and change the storage coefficient on
+        // the same solver. The first preview must remain committable.
+        const auto reversed = ale_multi.preview_ale(.025, motion_m, .99, sources);
+        const auto reference = ale_scalar.preview_ale(.025, motion_s, .99, sources);
+        expect_state_and_snapshot_near(reference, reversed, 1.e-10);
+        expect_transported_mass_rates(mesh_m, reversed);
+        EXPECT_NO_THROW(ale_multi.commit_ale(multi_ale, motion_m));
     }
 }
 
@@ -497,14 +481,12 @@ TEST(LowMachMultiRhsTransportTest, CarrierOperatorGroupingCountBatchProofAndBiCG
 {
     auto mesh = make_mesh_1d({0.0, 0.25, 0.5, 0.75, 1.0});
     const std::vector roles{R::SpeciesPhase::Liquid, R::SpeciesPhase::Resolved, R::SpeciesPhase::Dispersed};
-    auto catalog = std::make_shared<const R::SpeciesCatalog>(std::vector<R::SpeciesDefinition>{
-        {101, "s0", 0.02, {{"A", 1}}, roles},
-        {202, "s1", 0.03, {{"B", 1}}, roles},
-        {303, "s2", 0.04, {{"C", 1}}, roles}});
-    auto liquid = R::make_linear_compressible_mixture_liquid(
-        catalog, {250, 600, 10000, 2000000},
-        [](std::span<const double>)
-        { return R::LinearCompressibleMixtureLiquid{300, 100000, 1000, 4000, 0, 5e-9, 1e6, 0, 0}; });
+    auto catalog = std::make_shared<const R::SpeciesCatalog>(
+        std::vector<R::SpeciesDefinition>{{101, "s0", 0.02, {{"A", 1}}, roles}, {202, "s1", 0.03, {{"B", 1}}, roles},
+            {303, "s2", 0.04, {{"C", 1}}, roles}});
+    auto liquid =
+        R::make_linear_compressible_mixture_liquid(catalog, {250, 600, 10000, 2000000}, [](std::span<const double>)
+            { return R::LinearCompressibleMixtureLiquid{300, 100000, 1000, 4000, 0, 5e-9, 1e6, 0, 0}; });
     auto gas = R::make_ideal_gas_mixture(
         catalog, {{20, 300, 6000}, {20, 300, 6000}, {20, 300, 6000}}, {250, 600, 10000, 2000000});
 
@@ -517,11 +499,8 @@ TEST(LowMachMultiRhsTransportTest, CarrierOperatorGroupingCountBatchProofAndBiCG
     opts.linear.preconditioner = LinearPreconditioner::SymmetricGaussSeidel;
     opts.linear.tolerance = 1e-12;
     opts.linear.max_batch_width = 0;
-    opts.phase_roles = {
-        {Flow::PhaseRole::BulkLiquid, "liq"},
-        {Flow::PhaseRole::BulkGas, "gas_a"},
-        {Flow::PhaseRole::BulkGas, "gas_b"},
-        {Flow::PhaseRole::DispersedGas, "micro"},
+    opts.phase_roles = {{Flow::PhaseRole::BulkLiquid, "liq"}, {Flow::PhaseRole::BulkGas, "gas_a"},
+        {Flow::PhaseRole::BulkGas, "gas_b"}, {Flow::PhaseRole::DispersedGas, "micro"},
         {Flow::PhaseRole::DispersedGas, "large"}};
 
     Flow::State init;
@@ -534,20 +513,14 @@ TEST(LowMachMultiRhsTransportTest, CarrierOperatorGroupingCountBatchProofAndBiCG
         const double lm = 0.6 * vol * 1000.0;
         const double g_moles = 100000 * 0.1 * vol / (gas_constant * 300.0);
         const double f = z < 0.5 ? 0.6 : 0.3;
-        init.cells[c].phases = {
-            {liquid, {lm / 0.02, 0.0, 0.0}, 100000, lm * 1e6, 300.0},
+        init.cells[c].phases = {{liquid, {lm / 0.02, 0.0, 0.0}, 100000, lm * 1e6, 300.0},
             {gas, {f * g_moles, (1.0 - f) * 0.5 * g_moles, (1.0 - f) * 0.5 * g_moles}, 100000, 6000 * g_moles, 300.0},
             {gas, {(1.0 - f) * g_moles, 0.5 * f * g_moles, 0.5 * f * g_moles}, 100000, 6000 * g_moles, 300.0},
             {gas, {0.5 * g_moles, 0.3 * g_moles, 0.2 * g_moles}, 100000, 6000 * g_moles, 300.0},
             {gas, {0.2 * g_moles, 0.5 * g_moles, 0.3 * g_moles}, 100000, 6000 * g_moles, 300.0}};
-        init.cells[c].phase_numbers = {
-            std::nullopt, std::nullopt, std::nullopt, 15.0 * g_moles, 30.0 * g_moles};
-        init.cells[c].drift_velocity = {
-            Flow::Vector{0, 0, 0.0},
-            Flow::Vector{0, 0, 0.04},
-            Flow::Vector{0, 0, 0.09},
-            Flow::Vector{0, 0, -0.05},
-            Flow::Vector{0, 0, -0.11}};
+        init.cells[c].phase_numbers = {std::nullopt, std::nullopt, std::nullopt, 15.0 * g_moles, 30.0 * g_moles};
+        init.cells[c].drift_velocity = {Flow::Vector{0, 0, 0.0}, Flow::Vector{0, 0, 0.04}, Flow::Vector{0, 0, 0.09},
+            Flow::Vector{0, 0, -0.05}, Flow::Vector{0, 0, -0.11}};
     }
 
     Flow gmres_solver(mesh, {liquid, gas, gas, gas, gas}, opts);
@@ -623,10 +596,8 @@ TEST(LowMachMultiRhsTransportTest, MaxBatchWidthAndSpeciesPermutationInvariance)
 {
     auto mesh = make_mesh_1d({0.0, 0.25, 0.5, 0.75, 1.0});
     const std::vector roles{R::SpeciesPhase::Liquid, R::SpeciesPhase::Resolved, R::SpeciesPhase::Dispersed};
-    const std::vector<R::SpeciesDefinition> base_defs{
-        {101, "main", 0.02, {{"A", 1}}, roles},
-        {202, "trace", 0.03, {{"B", 1}}, roles},
-        {303, "dup", 0.02, {{"C", 1}}, roles},
+    const std::vector<R::SpeciesDefinition> base_defs{{101, "main", 0.02, {{"A", 1}}, roles},
+        {202, "trace", 0.03, {{"B", 1}}, roles}, {303, "dup", 0.02, {{"C", 1}}, roles},
         {404, "zero", 0.04, {{"D", 1}}, roles}};
 
     auto make_problem = [&](const std::vector<std::size_t>& perm, int max_batch_width)
@@ -638,14 +609,11 @@ TEST(LowMachMultiRhsTransportTest, MaxBatchWidthAndSpeciesPermutationInvariance)
             defs.push_back(base_defs[p]);
         }
         auto catalog = std::make_shared<const R::SpeciesCatalog>(defs);
-        auto liquid = R::make_linear_compressible_mixture_liquid(
-            catalog, {250, 600, 10000, 2000000},
-            [](std::span<const double>)
-            { return R::LinearCompressibleMixtureLiquid{300, 100000, 1000, 4000, 0, 5e-9, 0.0, 0, 0}; });
+        auto liquid =
+            R::make_linear_compressible_mixture_liquid(catalog, {250, 600, 10000, 2000000}, [](std::span<const double>)
+                { return R::LinearCompressibleMixtureLiquid{300, 100000, 1000, 4000, 0, 5e-9, 0.0, 0, 0}; });
         auto gas = R::make_ideal_gas_mixture(
-            catalog,
-            {{20, 300, 0.0}, {20, 300, 0.0}, {20, 300, 0.0}, {20, 300, 0.0}},
-            {250, 600, 10000, 2000000});
+            catalog, {{20, 300, 0.0}, {20, 300, 0.0}, {20, 300, 0.0}, {20, 300, 0.0}}, {250, 600, 10000, 2000000});
 
         Flow::Options opts;
         opts.minimum_pressure = 20000;
@@ -654,9 +622,7 @@ TEST(LowMachMultiRhsTransportTest, MaxBatchWidthAndSpeciesPermutationInvariance)
         opts.linear.backend = LinearSolverBackend::Gmres;
         opts.linear.tolerance = 1e-12;
         opts.linear.max_batch_width = max_batch_width;
-        opts.phase_roles = {
-            {Flow::PhaseRole::BulkLiquid, "liq"},
-            {Flow::PhaseRole::BulkGas, "gas"},
+        opts.phase_roles = {{Flow::PhaseRole::BulkLiquid, "liq"}, {Flow::PhaseRole::BulkGas, "gas"},
             {Flow::PhaseRole::DispersedGas, "micro"}};
 
         Flow::State init;
@@ -673,8 +639,7 @@ TEST(LowMachMultiRhsTransportTest, MaxBatchWidthAndSpeciesPermutationInvariance)
             const double liq_trace_mol = 1.0e-12;
             const double liq_rem_mol = (lm - liq_trace_mol * 0.03) / 0.02;
             const std::array<double, 4> liq_base{0.5 * liq_rem_mol, liq_trace_mol, 0.5 * liq_rem_mol, 0.0};
-            const std::array<double, 4> gas_base{
-                0.5 * base_gas, 1.0e-12 * base_gas, 0.5 * base_gas, 0.0};
+            const std::array<double, 4> gas_base{0.5 * base_gas, 1.0e-12 * base_gas, 0.5 * base_gas, 0.0};
             std::vector<double> l_moles(4), b_moles(4), d_moles(4);
             for (std::size_t k = 0; k < 4; ++k)
             {
@@ -685,14 +650,11 @@ TEST(LowMachMultiRhsTransportTest, MaxBatchWidthAndSpeciesPermutationInvariance)
             const double g_total = base_gas * (1.0 + 1.0e-12);
             const double signed_energy = g_total * 20.0 * (gas_T - 300.0);
             const bool internal_cell = z > 0.25 && z < 0.75;
-            init.cells[c].phases = {
-                {liquid, std::move(l_moles), 100000, 0.0, 300.0},
+            init.cells[c].phases = {{liquid, std::move(l_moles), 100000, 0.0, 300.0},
                 {gas, std::move(b_moles), 100000, signed_energy, gas_T},
                 {gas, std::move(d_moles), 100000, signed_energy, gas_T}};
             init.cells[c].phase_numbers = {std::nullopt, std::nullopt, 10.0 * base_gas};
-            init.cells[c].drift_velocity = {
-                Flow::Vector{0, 0, 0.0},
-                Flow::Vector{0, 0, internal_cell ? 0.07 : 0.0},
+            init.cells[c].drift_velocity = {Flow::Vector{0, 0, 0.0}, Flow::Vector{0, 0, internal_cell ? 0.07 : 0.0},
                 Flow::Vector{0, 0, internal_cell ? -0.05 : 0.0}};
         }
         auto solver = std::make_shared<Flow>(mesh, std::vector{liquid, gas, gas}, opts);
@@ -737,8 +699,8 @@ TEST(LowMachMultiRhsTransportTest, MaxBatchWidthAndSpeciesPermutationInvariance)
         }
         if (base_trial.state().cells[c].phase_numbers[2].has_value())
         {
-            EXPECT_NEAR(*rev_trial.state().cells[c].phase_numbers[2],
-                *base_trial.state().cells[c].phase_numbers[2], 1e-11);
+            EXPECT_NEAR(
+                *rev_trial.state().cells[c].phase_numbers[2], *base_trial.state().cells[c].phase_numbers[2], 1e-11);
         }
     }
 }
@@ -780,8 +742,7 @@ TEST(LowMachMultiRhsTransportTest, VanishedPopulationAndSourceNucleationInvarian
 
     // Now nucleate fresh dispersed population via SourceStageProvider: verify scalar vs multi-RHS match.
     const auto fingerprint = f.catalog->fingerprint();
-    auto provider = std::make_shared<Flow::SourceStageProvider>(Flow::SourceStageProvider{
-        "nucleation", 1, fingerprint,
+    auto provider = std::make_shared<Flow::SourceStageProvider>(Flow::SourceStageProvider{"nucleation", 1, fingerprint,
         [](const Flow::SourceStageContext& ctx)
         {
             Flow::SourceStageResult res;
@@ -840,8 +801,8 @@ TEST(LowMachMultiRhsTransportTest, ShiftedEnergyReferenceAndUlpPerturbationInvar
 
         const auto mesh = f.mesh;
         const auto fingerprint = f.catalog->fingerprint();
-        auto provider = std::make_shared<Flow::SourceStageProvider>(Flow::SourceStageProvider{
-            "nucleation", 1, fingerprint,
+        auto provider = std::make_shared<Flow::SourceStageProvider>(Flow::SourceStageProvider{"nucleation", 1,
+            fingerprint,
             [mesh, shift, top_cell_ulps](const Flow::SourceStageContext& ctx)
             {
                 Flow::SourceStageResult res;
@@ -854,8 +815,7 @@ TEST(LowMachMultiRhsTransportTest, ShiftedEnergyReferenceAndUlpPerturbationInvar
                     if (top_cell_ulps != 0 && mesh->cell_centroid(static_cast<LO>(c)).z > 0.75)
                     {
                         const double scale_e = ctx.transport.cells[c].phases[1].internal_energy;
-                        const double ulp =
-                            std::nextafter(scale_e, std::numeric_limits<double>::infinity()) - scale_e;
+                        const double ulp = std::nextafter(scale_e, std::numeric_limits<double>::infinity()) - scale_e;
                         bulk_e_src += static_cast<double>(top_cell_ulps) * ulp;
                     }
                     res.sources[c].species_moles = {{0.0, 0.0}, {-n_nuc, 0.0}, {n_nuc, 0.0}};
@@ -876,10 +836,9 @@ TEST(LowMachMultiRhsTransportTest, ShiftedEnergyReferenceAndUlpPerturbationInvar
     ASSERT_EQ(shift1e6.state().cells.size(), shift0.state().cells.size());
     for (std::size_t c = 0; c < shift0.state().cells.size(); ++c)
     {
-        EXPECT_NEAR(shift1e6.state().cells[c].mechanical_pressure, shift0.state().cells[c].mechanical_pressure,
-            1.0e-8);
-        EXPECT_NEAR(shift1e6.state().cells[c].phases[1].temperature, shift0.state().cells[c].phases[1].temperature,
-            5.0e-11);
+        EXPECT_NEAR(shift1e6.state().cells[c].mechanical_pressure, shift0.state().cells[c].mechanical_pressure, 1.0e-8);
+        EXPECT_NEAR(
+            shift1e6.state().cells[c].phases[1].temperature, shift0.state().cells[c].phases[1].temperature, 5.0e-11);
     }
 
     // A 1-ULP BulkGas energy perturbation under a 1e6 J/mol shift must not trigger a discrete
@@ -891,8 +850,8 @@ TEST(LowMachMultiRhsTransportTest, ShiftedEnergyReferenceAndUlpPerturbationInvar
         ASSERT_EQ(perturbed.state().cells.size(), shift1e6.state().cells.size());
         for (std::size_t c = 0; c < shift1e6.state().cells.size(); ++c)
         {
-            EXPECT_NEAR(perturbed.state().cells[c].mechanical_pressure,
-                shift1e6.state().cells[c].mechanical_pressure, 1.2e-8);
+            EXPECT_NEAR(
+                perturbed.state().cells[c].mechanical_pressure, shift1e6.state().cells[c].mechanical_pressure, 1.2e-8);
             EXPECT_NEAR(perturbed.state().cells[c].phases[1].temperature,
                 shift1e6.state().cells[c].phases[1].temperature, 3.0e-11);
         }
@@ -956,10 +915,9 @@ TEST(LowMachMultiRhsTransportTest, MpiEmptyOwnerCrossPartitionAleAndRollback)
         const std::vector roles{R::SpeciesPhase::Liquid, R::SpeciesPhase::Resolved};
         auto catalog = std::make_shared<const R::SpeciesCatalog>(std::vector<R::SpeciesDefinition>{
             {10, "vapor", 0.018, {{"A", 1}}, roles}, {29, "air", 0.029, {{"B", 1}}, roles}});
-        auto liquid = R::make_linear_compressible_mixture_liquid(
-            catalog, {250, 600, 10000, 2000000},
-            [](std::span<const double>)
-            { return R::LinearCompressibleMixtureLiquid{300, 100000, 1000, 4000, 0, 5e-9, 1e6, 0, 0}; });
+        auto liquid =
+            R::make_linear_compressible_mixture_liquid(catalog, {250, 600, 10000, 2000000}, [](std::span<const double>)
+                { return R::LinearCompressibleMixtureLiquid{300, 100000, 1000, 4000, 0, 5e-9, 1e6, 0, 0}; });
         auto gas = R::make_ideal_gas_mixture(catalog, {{20, 300, 6000}, {20, 300, 6000}}, {250, 600, 10000, 2000000});
 
         Flow::Options good;
@@ -979,11 +937,9 @@ TEST(LowMachMultiRhsTransportTest, MpiEmptyOwnerCrossPartitionAleAndRollback)
             const double alpha_g = z < 0.25 ? 0.2 : 0.0;
             const double lm = (1.0 - alpha_g) * vol * 1000.0;
             const double g = alpha_g > 0.0 ? 100000 * alpha_g * vol / (gas_constant * 300.0) : 0.0;
-            init.cells[c].phases = {
-                {liquid, {lm / 0.018, 0.0}, 100000, lm * 1e6, 300.0},
+            init.cells[c].phases = {{liquid, {lm / 0.018, 0.0}, 100000, lm * 1e6, 300.0},
                 {gas, {g, 0.0}, 100000, g * 6000.0, g > 0.0 ? 300.0 : 0.0}};
-            init.cells[c].drift_velocity = {
-                Flow::Vector{}, Flow::Vector{0, 0, z > 0.25 && z < 0.75 ? 0.2 : 0.0}};
+            init.cells[c].drift_velocity = {Flow::Vector{}, Flow::Vector{0, 0, z > 0.25 && z < 0.75 ? 0.2 : 0.0}};
         }
 
         for (const auto [grouped, split] : {std::pair{true, false}, std::pair{false, true}, std::pair{true, true}})
