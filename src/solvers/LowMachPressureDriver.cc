@@ -81,8 +81,7 @@ struct LowMachPressureDriver::Implementation
         Equation::Closure& closed;
         const Teuchos::RCP<Matrix>& matrix;
         const Pack::vector_type& rhs;
-        const std::vector<double>& gauge_coupling;
-        const std::vector<double>& gauge_row;
+        std::vector<double> gauge_coupling, gauge_row;
         std::span<const Diagonal> slots;
         const LinearSolverOptions& options;
         double volume_defect;
@@ -604,8 +603,9 @@ void LowMachPressureDriver::Implementation::Border::defer_cap(
             frozen.corrected = closed.corrected;
             frozen.cap_weights = std::move(closed.cap_weights);
             frozen.volume_weights = std::move(closed.volume_weights);
-            frozen.continuity_rhs.assign(diagonal.size(), 0.);
-            auto zero = Teuchos::rcp(new Pack::vector_type(map));
+            // Recovery has succeeded. Transfer the rows into the pending
+            // response and clear them only if the tangent is requested.
+            frozen.continuity_rhs = std::move(closed.continuity_rhs);
             std::vector<double> scratch(diagonal.size());
             const double ideal = linear ? closed.residuals.vented_volume_rate_defect * step.cap.fraction : 0.;
             if (linear)
@@ -616,8 +616,8 @@ void LowMachPressureDriver::Implementation::Border::defer_cap(
             }
             step.refresh_cap = [&driver, linear, ideal, dt, matrix = matrix, gauge, diagonal = std::move(diagonal),
                                    indices = std::vector<Diagonal>(slots.begin(), slots.end()),
-                                   frozen = std::move(frozen), coupling = gauge_coupling, row = gauge_row,
-                                   options = options, single = single_cap_cell, zero = std::move(zero),
+                                   frozen = std::move(frozen), coupling = std::move(gauge_coupling),
+                                   row = std::move(gauge_row), options = options, single = single_cap_cell,
                                    scratch = std::move(scratch)](
                                    vented_detail::CoupledStep& frame, double represented) mutable
             {
@@ -637,7 +637,8 @@ void LowMachPressureDriver::Implementation::Border::defer_cap(
                 }
                 cap.fraction = 0.;
                 driver.solver.notify_operator_values_changed();
-                Border system{frozen, matrix, *zero, coupling, row, indices, options, 0., single};
+                Border system{frozen, matrix, driver.pressure_rhs, std::move(coupling), std::move(row), indices,
+                    options, 0., single};
                 const auto error = SimpleFluid::detail::capture_local_failure(
                     [&]
                     {
@@ -645,6 +646,10 @@ void LowMachPressureDriver::Implementation::Border::defer_cap(
                         // column zero without an iteration-zero GMRES deflation.
                         system.solve_options.active_columns.assign(single ? 2 : 4, true);
                         system.solve_options.active_columns.front() = false;
+                        // The deferred solve runs after projection and before
+                        // the next corrector overwrites this private vector.
+                        driver.pressure_rhs.putScalar(0.);
+                        std::ranges::fill(frozen.continuity_rhs, 0.);
                         auto values = matrix->getLocalValuesHost(Tpetra::Access::ReadWrite);
                         for (size_t c = 0; c < indices.size(); ++c)
                             if (static_cast<LO>(c) != gauge)
@@ -920,8 +925,8 @@ LowMachPressureDriver::Result LowMachPressureDriver::Implementation::project(con
     if (!uniform && (bordered || step))
         collective_detail::require_uniform_batch_options(
             grid, options, "Pressure linear batch width", "Pressure linear batch policy");
-    Border border{
-        closed, matrix, pressure_rhs, gauge_coupling, gauge_row, slots, options, volume_defect, global_flags[1] == 0};
+    Border border{closed, matrix, pressure_rhs, std::move(gauge_coupling), std::move(gauge_row), slots, options,
+        volume_defect, global_flags[1] == 0};
     // A roundoff-level volume mismatch can advect a trace population
     // into a vacant neighbor. Try the stationary initial guess only when
     // every rank has an unforced contact and the full residual passes.
