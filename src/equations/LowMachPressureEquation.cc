@@ -39,7 +39,10 @@ LowMachPressureEquation::LowMachPressureEquation(SP<const Mesh> mesh)
 
 LowMachPressureEquation::~LowMachPressureEquation() = default;
 
-const LowMachPressureEquation::Mesh& LowMachPressureEquation::mesh() const noexcept { return *d->mesh; }
+const LowMachPressureEquation::Mesh& LowMachPressureEquation::mesh() const noexcept
+{
+    return *d->mesh;
+}
 
 const FVM::CellGradientCache<LowMachPressureEquation::Pack, LowMachPressureEquation::Mesh>&
 LowMachPressureEquation::gradient_cache() const noexcept
@@ -224,8 +227,7 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close_impl(
                 if (!std::isfinite(value))
                     throw std::invalid_argument("Nonfinite continuity target.");
 
-            const auto owned = [&](LO cell)
-            { return cell >= 0 && static_cast<size_t>(cell) < nc; };
+            const auto owned = [&](LO cell) { return cell >= 0 && static_cast<size_t>(cell) < nc; };
             for (size_t f = 0; f < mesh.num_faces(); ++f)
             {
                 const auto face = static_cast<LO>(f);
@@ -429,14 +431,18 @@ LowMachPressureEquation::Candidate LowMachPressureEquation::recover_impl(const C
     if (closed.cell_gradient == CellPressureGradient::Interior)
         FVM::cell_gradient(correction, gradient, d->gradient_cache);
     else
-        FVM::cell_gradient(correction, BoundaryConditionMap{}, gradient, d->gradient_cache,
-            FVM::CellGradientScheme::LeastSquares);
-    gradient.sync_ghosts();
+        FVM::cell_gradient(
+            correction, BoundaryConditionMap{}, gradient, d->gradient_cache, FVM::CellGradientScheme::LeastSquares);
+    // A two-point face correction never reads a neighbor gradient.
+    // Standalone recovery still returns synchronized caller scratch.
+    const bool standalone = !material_candidate;
+    if (standalone || closed.corrected)
+        gradient.sync_ghosts();
     collective_detail::collective_local_validation(mesh, "Low-Mach corrected face flux",
         [&]
         {
             const auto increments = correction.local_read_view();
-            const auto gradients = gradient.local_read_view();
+            const auto gradients = closed.corrected ? gradient.local_read_view() : gradient.owned_read_view();
             const auto read_gradient = [&](LO cell)
             { return Mesh::Vec3{gradients(cell, 0), gradients(cell, 1), gradients(cell, 2)}; };
             auto values = candidate_flux.owned_write_view();
@@ -545,7 +551,7 @@ LowMachPressureEquation::Candidate LowMachPressureEquation::recover_impl(const C
             const auto increments = correction.local_read_view();
             const auto pressures = state.mechanical_pressure.local_read_view();
             const auto velocities = state.velocity.local_read_view();
-            const auto gradients = gradient.local_read_view();
+            const auto gradients = gradient.owned_read_view();
             result.mechanical_pressure.resize(mesh.num_owned_cells());
             result.velocity.resize(mesh.num_owned_cells());
             for (size_t c = 0; c < mesh.num_owned_cells(); ++c)

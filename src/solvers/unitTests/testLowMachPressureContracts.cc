@@ -480,6 +480,10 @@ TEST(LowMachPressureContractsTest, AnchoredRecoveryUsesFrozenInputsAndRejectsAli
     const auto candidate = f.equation.recover_candidate(closed, correction, state, {flux, gradient});
     EXPECT_DOUBLE_EQ(candidate.residuals.maximum_continuity_residual, 0.);
     EXPECT_DOUBLE_EQ(candidate.residuals.maximum_linearized_continuity_residual, 0.);
+    // Standalone recovery publishes its scratch overlap even for a
+    // two-point face law. The cell correction is -dt/rho times this gradient.
+    for (size_t c = 0; c < f.grid->num_local_cells(); ++c)
+        EXPECT_NEAR(gradient.local_value(static_cast<LO>(c)).z, -1.2, 2.e-12);
     for (size_t c = 0; c < f.target.size(); ++c)
     {
         EXPECT_DOUBLE_EQ(candidate.mechanical_pressure[c], correction.owned_value(static_cast<LO>(c)));
