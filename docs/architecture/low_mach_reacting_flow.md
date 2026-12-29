@@ -37,9 +37,9 @@ change or rollback refreshes the momentum geometry and reconstructs
 the pressure equation before the next solve. A trial retains no cache
 reference. The pressure driver persists across these changes because
 planar motion preserves maps and face indexing. It invalidates the
-numerical preconditioner on refresh. The next projection rebuilds all
-coefficients and factors while reusing compatible storage and the
-map-bound MueLu configuration.
+numerical preconditioner on refresh. The next projection rebuilds the
+mobility coefficients and numerical solver factors while reusing
+compatible storage and the map-bound MueLu configuration.
 
 | Phase | Implementation and ownership |
 |---|---|
@@ -163,7 +163,11 @@ The material law multiplies **both** terms by its frozen carrier fraction.
 The absolute swept rate remains prescribed on exterior faces. A sparse
 product of the signed face balance and the cached least-squares
 reconstruction brings in the complete neighboring gradient rows across
-partitions. The projected carrier rates are then recomputed from the solved
+partitions. The driver can retain the reconstruction for an unchanged
+cell map, geometry epoch and gradient policy. All ranks agree on a
+rebuild before constructing a new channel map or gradient rows. The
+face balance still uses the latest mobility and material fractions.
+The projected carrier rates are then recomputed from the solved
 field and synchronized gradients before the cell residuals are checked.
 This includes the caloric diagonal and the vented volume mode.
 For orthogonal interior faces the two-point assembly sizes each row from

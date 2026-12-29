@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <optional>
@@ -52,13 +53,19 @@ struct LowMachPressureDriver::Implementation
     std::optional<Equation::ScalarField> nonlinear_correction;
     BelosLinearSolver<Equation::Pack> solver;
     OrthogonalAssembly orthogonal;
+    struct Reconstruction
+    {
+        Teuchos::RCP<Matrix> matrix;
+        std::uint64_t epoch = 0;
+        Equation::CellPressureGradient gradient{};
+    } reconstruction;
 
     OrthogonalAssembly prepare_orthogonal(const Equation::Closure& closed, std::optional<GO> gauge) const;
     Teuchos::RCP<Matrix> orthogonal_matrix(
         const Equation::Closure& closed, std::vector<double>& gauge_coupling, std::vector<Diagonal>* slots);
 
     Teuchos::RCP<Matrix> corrected_matrix(const Equation& equation, const Equation::Closure& closed,
-        std::vector<double>& gauge_column, std::vector<double>& gauge_row, std::vector<Diagonal>* slots) const;
+        std::vector<double>& gauge_column, std::vector<double>& gauge_row, std::vector<Diagonal>* slots);
 
     using CapResponse = vented_detail::CoupledStep::CapResponse;
     Result project(const Equation& equation, const Equation::Input& input, const Equation::Mode& mode,
@@ -235,18 +242,35 @@ auto LowMachPressureDriver::Implementation::orthogonal_matrix(const Equation::Cl
 // the cached pressure/gradient reconstruction. The second-ring columns are
 // imported by the sparse product, so a rank cut does not lag either gradient.
 auto LowMachPressureDriver::Implementation::corrected_matrix(const Equation& equation, const Equation::Closure& closed,
-    std::vector<double>& gauge_column, std::vector<double>& gauge_row, std::vector<Diagonal>* slots) const
+    std::vector<double>& gauge_column, std::vector<double>& gauge_row, std::vector<Diagonal>* slots)
     -> Teuchos::RCP<Matrix>
 {
     using SimpleFluid::detail::pressure_reconstruction_matrix;
     const auto cells = mesh->owned_cell_map();
     const auto overlap = mesh->overlap_cell_map();
     const auto nc = mesh->num_owned_cells();
-    Teuchos::RCP<const Pack::map_type> channels;
-    const auto& cache = equation.gradient_cache();
-    const auto reconstruction = closed.cell_gradient == Equation::CellPressureGradient::Interior
-                                    ? pressure_reconstruction_matrix<Pack, false>(*mesh, cache, {}, channels)
-                                    : pressure_reconstruction_matrix<Pack, true>(*mesh, cache, {}, channels);
+    // The reconstruction depends on geometry and the gradient policy.
+    // Its channel map depends only on the owned cell numbering. Different
+    // driver histories must agree before entering either collective build.
+    const auto epoch = mesh_geometry_epoch(*mesh);
+    const bool new_map =
+        reconstruction.matrix.is_null() || reconstruction.matrix->getDomainMap().getRawPtr() != cells.getRawPtr();
+    const bool stale = epoch != reconstruction.epoch || closed.cell_gradient != reconstruction.gradient;
+    const int local = new_map ? 2 : int(stale);
+    int rebuild = 0;
+    Teuchos::reduceAll(*cells->getComm(), Teuchos::REDUCE_MAX, 1, &local, &rebuild);
+    auto gradient_rows = reconstruction.matrix;
+    if (rebuild)
+    {
+        Teuchos::RCP<const Pack::map_type> channel_map;
+        if (rebuild == 1)
+            channel_map = reconstruction.matrix->getRowMap();
+        const auto& cache = equation.gradient_cache();
+        gradient_rows = closed.cell_gradient == Equation::CellPressureGradient::Interior
+                            ? pressure_reconstruction_matrix<Pack, false>(*mesh, cache, {}, channel_map)
+                            : pressure_reconstruction_matrix<Pack, true>(*mesh, cache, {}, channel_map);
+    }
+    const auto channels = gradient_rows->getRowMap();
     Teuchos::RCP<Matrix> balance, matrix;
     collective_detail::collective_local_validation(*mesh, "Composite material pressure response",
         [&]
@@ -299,7 +323,11 @@ auto LowMachPressureDriver::Implementation::corrected_matrix(const Equation& equ
             }
         });
     balance->fillComplete(channels, cells);
-    SimpleFluid::detail::multiply_pressure_factors<Pack>(*mesh, *balance, *reconstruction, matrix);
+    SimpleFluid::detail::multiply_pressure_factors<Pack>(*mesh, *balance, *gradient_rows, matrix);
+    // The first balance fill can initialize the channel directory collectively.
+    // Never retain a new map from a failed assembly before that point.
+    if (rebuild)
+        reconstruction = {std::move(gradient_rows), epoch, closed.cell_gradient};
 
     // The skew operator is nonsymmetric. The bordered solve needs both the
     // column eliminated from the grounded rows and the original gauge row.

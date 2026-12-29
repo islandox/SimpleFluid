@@ -621,9 +621,10 @@ std::shared_ptr<Mesh> skew_composite(unsigned n, bool strip = false)
     return std::make_shared<Mesh>(geometry, Mesh::DistributionOptions{.allow_empty_partitions = true});
 }
 
-void check_composite_cap(const std::shared_ptr<Mesh>& grid, Vector gradient, double cap_center_x, double area)
+void check_composite_cap(const std::shared_ptr<Mesh>& grid, Vector gradient, double cap_center_x, double area,
+    Driver* retained = nullptr, double height = 1.125)
 {
-    constexpr double dt = .125, height = 1.125, defect = .03125;
+    constexpr double dt = .125, defect = .03125;
     const auto comm = grid->owned_cell_map()->getComm();
     const int local_empty = grid->num_owned_cells() == 0;
     int empty = 0;
@@ -633,7 +634,9 @@ void check_composite_cap(const std::shared_ptr<Mesh>& grid, Vector gradient, dou
     motion.begin_trial(height, dt);
     const auto ale = S::FVM::make_validated_planar_ale_control_volume_state(*grid, motion);
     Pressure equation(grid);
-    Driver driver(grid);
+    Driver fresh(grid);
+    auto* driver = retained ? retained : &fresh;
+    auto policy = Pressure::CellPressureGradient::Interior;
     Pressure::ScalarField rho(grid, 0., "density"), pressure(grid, 0., "mechanical_pressure");
     Pressure::VectorField velocity(grid, Vector{}, "velocity");
     Pressure::FaceField theta(grid, 0., "material_fraction"), material(grid, 0., "relative_anchor"),
@@ -681,8 +684,7 @@ void check_composite_cap(const std::shared_ptr<Mesh>& grid, Vector gradient, dou
     linear.verbosity = 0;
     const auto project = [&]
     {
-        return driver.project(equation,
-            {rho, dt, target, predictor, Pressure::CellPressureGradient::Interior, Pressure::VentedCap{cap}},
+        return driver->project(equation, {rho, dt, target, predictor, policy, Pressure::VentedCap{cap}},
             Pressure::AnchoredMaterialALE{{chi, theta, material, predictor}, ale}, {corrected, pressure, velocity},
             linear, 1.e-12);
     };
@@ -726,17 +728,60 @@ void check_composite_cap(const std::shared_ptr<Mesh>& grid, Vector gradient, dou
             EXPECT_NEAR(corrected.owned_value(face), swept + relative(face),
                 2.e-10 * dt * gradient.norm() * grid->face_area(face));
     }
+    if (retained)
+    {
+        // Change the gradient operator on the same geometry. A fresh driver
+        // supplies the reference for this different boundary treatment.
+        const auto reset = [&]
+        {
+            pressure.put_value(0.);
+            velocity.put_value(Vector{});
+            corrected.put_value(7.);
+        };
+        reset();
+        policy = Pressure::CellPressureGradient::HomogeneousNeumann;
+        driver = &fresh;
+        const auto reference = project();
+        std::vector<double> expected;
+        for (const auto face : corrected.owned_face_ids())
+            expected.push_back(corrected.value(face));
+        reset();
+        driver = retained;
+        const auto repeated = project();
+        EXPECT_NEAR(repeated.vented_volume_rate_defect, reference.vented_volume_rate_defect, 2.e-10 * defect);
+        for (const auto face : corrected.owned_face_ids())
+            EXPECT_NEAR(corrected.value(face), expected[corrected.owned_row(face)], 2.e-10 * gradient.norm());
+
+        // The last rank alone has a cold driver, even if it owns no cells.
+        reset();
+        Driver cold(grid);
+        if (comm->getRank() == comm->getSize() - 1)
+            driver = &cold;
+        const auto mixed = project();
+        EXPECT_NEAR(mixed.vented_volume_rate_defect, reference.vented_volume_rate_defect, 2.e-10 * defect);
+        for (const auto face : corrected.owned_face_ids())
+            EXPECT_NEAR(corrected.value(face), expected[corrected.owned_row(face)], 2.e-10 * gradient.norm());
+        reset();
+        policy = Pressure::CellPressureGradient::Interior;
+        driver = retained;
+        EXPECT_TRUE(project().linear.converged);
+    }
     motion.rollback_trial();
 }
 
 TEST(LowMachPressureContractsTest, CompositeMovingCapUsesBothSkewGradientsAndTheNonsymmetricGaugeRow)
 {
-    check_composite_cap(skew_composite(3), {1.25, -.75, .375}, .6875, 1.);
+    const auto mesh = skew_composite(3);
+    Driver retained(mesh);
+    for (const double height : {1.125, 1.375})
+        check_composite_cap(mesh, {1.25, -.75, .375}, .6875, 1., &retained, height);
 }
 
 TEST(LowMachPressureContractsTest, CompositePressureProductAndBorderIncludeEmptyOwners)
 {
-    check_composite_cap(skew_composite(2, true), {1.25, 0., 0.}, .6875, 1.);
+    const auto mesh = skew_composite(2, true);
+    Driver retained(mesh);
+    check_composite_cap(mesh, {1.25, 0., 0.}, .6875, 1., &retained);
 }
 
 TEST(LowMachPressureContractsTest, CompositeCapRecoversLinearPressureAcrossCoarseFineFaces)
