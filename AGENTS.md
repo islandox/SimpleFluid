@@ -12,10 +12,13 @@ any more specific directory guidance.
 
 ## Repository references
 
-- Keep commit subjects and bodies, documentation, code, comments, diagnostics,
-  test names, and fixtures free of downstream project names, experiment names,
-  and external case or run identifiers. Describe the physical setup, numerical
-  behavior, or integration role instead.
+- Keep commit subjects and bodies (including `Tests:`), documentation, code,
+  comments, diagnostics, test names, and fixtures free of downstream project
+  names, experiment or facility names, and external case, campaign, or run
+  identifiers (such as `Run N`). Omit external campaign step and checkpoint
+  numbers (such as `Step N` and `stateN`) and specific external mesh or cell
+  IDs (such as `cell NNNN`). Describe the physical setup, numerical mechanism,
+  or repository test or benchmark instead.
 - Do not cite untracked or ignored files, machine-local paths, or private
   reports as evidence. Use tracked repository-relative paths, published
   citations, or reproducible commands with caller-selected output paths.
