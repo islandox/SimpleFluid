@@ -71,7 +71,7 @@ std::shared_ptr<LowMachMixtureSolver::ALEGeometryCertificate> LowMachMixtureSolv
                       (!d->accepted_planar_motion || d->accepted_planar_motion == motion.d_authority),
                 "Planar authority must be live, idle and bound to this exact current accepted mesh.");
         });
-    const auto snapshot = motion.snapshot(); // Collective exact native-axis/motion-lease proof, no EOS.
+    auto snapshot = motion.snapshot(); // Collective exact native-axis/motion-lease proof, no EOS.
     std::shared_ptr<ALEGeometryCertificate> result;
     collective_detail::collective_local_validation(mesh, "Owned planar geometry certificate",
         [&]
@@ -80,20 +80,27 @@ std::shared_ptr<LowMachMixtureSolver::ALEGeometryCertificate> LowMachMixtureSolv
             result->owner = d->planar_owner;
             result->motion_identity = motion.d_authority;
             result->geometry_identity = mesh.geometry_identity();
-            result->source = snapshot;
+            result->source = std::move(snapshot);
             result->logical_geometry = d->logical_geometry;
             result->old_geometry_epoch = result->new_geometry_epoch = d->epoch;
-            result->old_volumes.resize(mesh.num_local_cells());
-            result->new_volumes.resize(mesh.num_local_cells());
-            result->swept_flux.assign(mesh.num_faces(), 0.);
-            for (size_t c = 0; c < mesh.num_local_cells(); ++c)
+            // Record only the source here. The trial supplies its own
+            // target volumes and sweeps, while a checkpoint uses the
+            // accepted geometry at the end of its interval.
+            const auto cells = mesh.num_local_cells();
+            const auto faces = mesh.num_faces();
+            result->old_volumes.reserve(cells);
+            result->cell_ids.reserve(cells);
+            result->cell_geometry_ids.reserve(cells);
+            result->face_ids.reserve(faces);
+            result->face_geometry_ids.reserve(faces);
+            for (size_t c = 0; c < cells; ++c)
             {
                 const LO cell = static_cast<LO>(c);
-                result->old_volumes[c] = result->new_volumes[c] = mesh.cell_volume(cell);
+                result->old_volumes.push_back(mesh.cell_volume(cell));
                 result->cell_ids.push_back(mesh.cell_global_id(cell));
                 result->cell_geometry_ids.push_back(mesh.cell_geometry_global_id(cell));
             }
-            for (size_t f = 0; f < mesh.num_faces(); ++f)
+            for (size_t f = 0; f < faces; ++f)
             {
                 const LO face = static_cast<LO>(f);
                 result->face_ids.push_back(mesh.face_global_id(face));
@@ -292,7 +299,6 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
     const auto& mesh = *d->mesh;
     State candidate;
     Diagnostics statistics;
-    std::vector<double> candidate_flux;
     std::shared_ptr<const ALEGeometryCertificate> certificate;
     std::shared_ptr<const QbmmPublication> publication;
     std::shared_ptr<const turbulence_detail::Candidate> turbulence_candidate;
@@ -324,7 +330,6 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
                     "An unconverged vented height candidate cannot be committed.");
             candidate = trial.candidate;
             statistics = trial.statistics;
-            candidate_flux = trial.face_flux;
             publication = prepare_qbmm_publication(trial, controller_diagnostics);
         });
     collective_detail::require_uniform_value(mesh, trial.preview_id, "Planar collective trial selection");
@@ -346,7 +351,7 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
                 certificate->validate_maps(mesh);
             });
         d->refresh_numeric_geometry();
-        d->stage_publication_fields(candidate, candidate_flux);
+        d->stage_publication_fields(candidate, trial.face_flux);
         if (d->turbulence)
             turbulence_candidate = d->turbulence->stage_candidate(d->options, *turbulence_candidate, statistics);
         motion.accept_trial();
@@ -389,6 +394,7 @@ LowMachMixtureSolver::Checkpoint LowMachMixtureSolver::checkpoint(const PlanarMo
         [&]
         {
             d->validate_planar_checkpoint_provenance(motion);
+            geometry->new_volumes = geometry->old_volumes;
             // Preserve the accepted interval as well as the geometry at its end. The
             // boundary flux can carry a nonzero sweep even though the motion is idle.
             if (std::holds_alternative<Mesh::MultiRegionPtr>(d->mesh->variant()) || d->requires_coupled_restart())
@@ -397,6 +403,8 @@ LowMachMixtureSolver::Checkpoint LowMachMixtureSolver::checkpoint(const PlanarMo
                 geometry->swept_flux = motion.d_face_mesh_fluxes;
                 geometry->checkpoint_diagnostics = motion.d_diagnostics;
             }
+            else
+                geometry->swept_flux.assign(d->mesh->num_faces(), 0.);
             result = checkpoint_state();
         });
     result.ale_geometry = std::move(geometry);
