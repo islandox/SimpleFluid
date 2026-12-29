@@ -155,7 +155,7 @@ controller owns the geometry and makes one of three decisions.
    must all pass. Failure to close the surface can request another move.
 
 For an unconverged flow the projection's remaining volume rate
-`vented_volume_rate_defect` includes the linearized pressure response.
+`vented_volume_rate_defect` includes the integrated pressure response.
 Use $r=\Delta t\,\dot V_{\mathrm{defect}}$ as a predictor only.
 The ordinary update is $h+r/A$. A secant estimate from the last two feasible
 projections can replace the direct increment if it is finite, points in
@@ -175,95 +175,118 @@ The v14 surface signature binds `coupled-picard-v1`. Both settings of
 
 ### Pressure-sensitive gas volume
 
-On a short step the projected volume correction can greatly exceed the
-measured volume defect. A cap increment changes the pressure throughout
-the pool, which can suppress nucleation on the next sweep. In that case
-two successive projections sample different gas inventories. Their
-secant need not approximate the response to height alone.
+In a coupled sectional preview the pressure projection uses the signed
+compression $Q(x)$ in m³ at pressure increment $x$. Inventory, dissolved
+film exchange and births supply separate terms. Each vanishes at zero
+increment. Only accepted physical source substeps contribute samples.
+The pressure iteration never invokes a rate callback, inverts a population
+or repeats caloric recovery. It never supplies a physical debit or credit.
 
-A positive integrated population number source on any rank activates
-the coupled response for the rest of the preview. A pre-existing population
-undergoing only film transfer keeps the ordinary height iteration.
-On a rejected coupled sweep with sectional gas present, the rate law
-and transport both use the projected carrier pressure for their next
-guess, even if no bubble was born. Otherwise a pressure-dependent growth
-law would see the preceding caloric pressure and lag transport by a sweep.
-For each gas phase in an owned cell, estimate the decrease in net source
-mass per unit increase in carrier pressure. For positive EQMOM birth
-receipts with net gas production, pair the source with the liquid pressure
-supplied to the rate law. On the first active sweep this pressure can
-still differ from the projected transport pressure. Convert the slope
-to a volume derivative with the most recent occupied specific volume.
-Write $s$ for integrated gas source mass, $v$ for specific volume and
-$\Delta p=p-p_{\rm prev}$. The ordinary estimate is
-$b=v(s_{\rm prev}-s)/\Delta p$. Let $B$ be the previous source response
-and $C_0$ the fixed-stock EOS compliance, both in m³/Pa. A forming
-sample has positive birth receipts and positive net gas production.
-Across a switch, use the forming sample's specific volume in $b$ in
-either direction. On shutoff the remaining bubbles can have very
-different masses and capillary pressures from the lost nuclei.
-
-On the first sample there is no pressure difference. If this sample
-is forming on an existing population, use the first replay record with
-dissolved film exchange, skipping any leading collision stages. Initialize
-$B=v m_d/p$, where $m_d$ is the film species' dissolved mass before the
-entire population stage.
-This is the compliance scale for a dissolved inventory proportional to
-pressure at equilibrium (unit logarithmic sensitivity). It supplies a
-first projection guess without evaluating the rate law again or assuming
-the rate law must follow this proportionality. All other first samples
-start with zero source response. Subsequent samples use the measured
-secants below. The donor scale uses the existing provisional source
-receipt and adds no restart state.
-
-When two forming samples include pre-existing gas, the mean specific
-volume can overstate the marginal volume of new bubbles. For positive
-transported mass $m_a=m-s$ and $b>C_0$, also compare both populations
-at the same transported mass,
+**Inventory.** Retain the final common-temperature quadrature, including
+all occupied segments. For each node let $L=2\sigma/R_0$,
+$B=\rho/(\partial\rho/\partial p_b)_T$, and $y=R_0/R$. At fixed mass,
+count, temperature and tension solve on the stable branch
 
 $$
-b_m=b+(v_{\rm prev}-v)(m_a+s_{\rm prev})/\Delta p.
+x=B(y^3-1)-L(y-1),\quad
+Q_i=V_{i0}(1-y^{-3}),\quad
+Q_i'=\frac{3 V_{i0}}{y^4(3By^2-L)}.
 $$
 
-Use this estimate only if $b_m>C_0$ and $b/2\le b_m<b$. This bounds
-the influence of changes in composition, temperature and EOS compression
-on the source estimate. The fixed-stock EOS derivative stays in the
-pressure equation.
+This local solve is exact for ideal gas and affine isothermal density.
+For an opaque nonlinear EOS the predictor freezes the node's density
+derivative at the anchor. It evaluates no arbitrary EOS callbacks inside
+Newton. The recovered full EOS derivative $C_0=-dV/dp$ supplies the
+remaining thermal and nonsectional response,
 
-Use only finite nonnegative estimates. Normally require
-$|\Delta p|>\sqrt{\epsilon}\max(p,p_{\rm prev})$ for binary64 precision
-$\epsilon$. A steep birth law can still give a resolved source difference
-at smaller pressure changes. For two forming samples with $B>C_0$,
-also admit a slope in $[B/2,2B]$ if
-$|\Delta p|>64\epsilon\max(p,p_{\rm prev})$ and
-$|s-s_{\rm prev}|>\sqrt{\epsilon}\max(s,s_{\rm prev})$.
+$$
+Q_{\rm inv}= C_0 x+\sum_i[Q_i(x)-Q_i'(0)x].
+$$
 
-Two consecutive zero sources sample only the inactive side. Halve $B$
-while pressure falls back towards activation and clear it otherwise.
-Film exchange can persist above the birth threshold. Retain the slope
-at shutoff while pressure falls back towards activation. For successive
-nonforming samples with resolved falling pressure, compare the incremental
-film volume $v|s-s_{\rm prev}|$ with $C_0|\Delta p|$. If it fits within
-that compression and the film secant magnitude is below half the retained
-slope, halve the retained slope while it exceeds $C_0$. A steady background
-film transfer cancels in this comparison. Film-only history cannot
-initialize the safeguard. Renewed formation or a pressure rise on the
-inactive branch ends the return sequence.
+Thus $Q_{\rm inv}'(0)=C_0$ exactly. If a negative background would make
+the net tangent negative on compression, stop this integral at the
+stationary point. Reject evaluations beyond the carrier, internal
+pressure or stable-branch bounds.
 
-The measured volumes, physical continuity target, source
-receipts and pressure work use the actual transported and reacted state.
-The next source guess uses the same projected carrier pressure as transport.
+**Film.** A provider may attach a pure pressure partial to the private
+`eqmom_source_detail::FrozenMassFilmLaw` with `with_pressure_partial`.
+Return the frozen coefficient times area in m³/s and the derivative of
+equilibrium concentration with respect to **carrier** pressure in
+mol/(m³ Pa). Include the Laplace amplification when applicable. For
+ideal-gas Henry equilibrium this derivative is
+$H/[1-(p_b-p)/(3p_b)]$. The enclosure and partial can be attached in
+either order. The callable type, physical evaluator and reuse key stay
+the same. A coefficient enclosure alone conveys no derivative. For a split
+film stage, also supply the original `EqmomFilmValues` in the partial's
+`initial` field. This lets the predictor sample the partial at the same
+midpoint mass without calling the physical law again.
 
-For two forming samples with rising pressure and $B>C_0$, bound
-the loss on a flat birth plateau by using $\max(b,B/2)$. The next
-projection can otherwise overshoot the shutoff pressure. If activation
-refines a retained film partition, the secant across that switch also
-contains the change in temporal discretization. Reinitialize the
-dissolved-stock estimate on this new partition. For a positive source
-increment $\Delta s$ use the incremental specific volume
-$v+(v-v_{\rm prev})(m-\Delta s)/\Delta s$ when it lies between
-$v/2$ and $v$, otherwise use $v$. This leaves the source schedule,
-material transfers and convergence comparisons intact.
+At frozen exposure $\alpha_i=\Delta t\,k_i A_i N_i$, the implicit
+shared-pool derivative for one backward Euler stage is
+
+$$
+c'_{\rm end}=\frac{V_l c'_{\rm in}+\sum_i\alpha_i c'_{\rm eq,i}}
+                    {V_l+\sum_i\alpha_i},\qquad
+\Delta n_i'=\alpha_i(c'_{\rm end}-c'_{\rm eq,i}).
+$$
+
+Accumulate the signed mass derivatives by donor segment, propagating
+the pool derivative chronologically and using the midpoint concentration
+for split film stages. Freeze birth debits, donor weights and routing.
+For opaque laws, missing midpoint inputs, an unresolved donor measure,
+invalid partials or a moving outlet use a same-partition secant of the film and lower-exit mass on that segment. No pressure
+dependence is inferred from the value of a callback. For opposing signs
+retain the nonnegative part of the net anchor volume compliance and
+apportion it among the contracting segments in proportion to their
+anchor contributions. This guards monotonicity without altering the
+actual transfers.
+
+**Births.** Positive population production activates the screened height
+response. Only birth allocations enter each receiving segment's mass
+hinge. Track forming and inactive observations separately at their rate
+pressures. A resolved crossing secant bounds the forming slope from
+below on a switch. Rising-pressure plateaus can reduce a dominant slope
+by at most a factor of two per sample. Intersect the branches inside
+the observed pressure bracket. A single observed branch is linear.
+A contradictory observation invalidates the opposite boundary. A
+changed physical substep partition resets the fit. On existing stock,
+the first dissolved-film record can seed the slope from dissolved mass
+divided by pressure, apportioned among the birth segments. Skip leading
+collision stages.
+
+For both source terms integrate the mass compliance against the segment's
+specific volume $v_r(p)=V_r(p)/M_r$, splitting at any birth switch.
+For an empty ideal-gas segment use the receiving bubble mass. If the
+whole family vanishes its last observed temperature and tension can
+supply that calculation without retaining any stock. For one occupied
+node the volume integral divided by its anchor volume is
+$3B\log y-(L/2)(1-y^{-2})$. The source terms describe changes in mass
+alone. Compression of the current stock is counted only in $Q_{\rm inv}$.
+
+### Inner pressure prediction
+
+Start with the ordinary pressure solve at $Q'(0)/\Delta t$. Keep its
+pressure when no rank crosses a hinge and the local nonlinear remainder
+divided by trial cell volume is at most one sixty-fourth of the volume
+tolerance. Otherwise at iterate $x$ update only the packed diagonal
+and the shift of the original RHS, including the grounded row,
+
+$$
+(L_{\rm face}+\operatorname{diag}(Q'(x)/\Delta t))x_{\rm next}
+=b+[Q'(x)x-Q(x)]/\Delta t .
+$$
+
+Reuse the graph and invalidate numeric setup on each change. All ranks
+participate in bounds checks and backtracking on the largest scaled
+volume defect. Require a stable active set, a resolved Taylor remainder
+and a resolved smooth update. A failed refinement or eight-solve
+exhaustion returns to the original linear solve and its ordinary
+recovery checks. Recovery uses the integrated secant. The carrier
+roundoff check also accounts for compression along the traversed
+branches. Warm transfers carry history only within this preview.
+Cold restaging, pressure rejection and rollback discard it. The
+physical inventories, acceptance checks, budgets and v14 archive are
+unchanged.
 
 A move after a held height starts a fresh partition. If a forming
 sample just refined a retained partition, a full pressure rise can
@@ -278,8 +301,9 @@ and all physical checks use the undamped values.
 ### Height response of a screened column
 
 For full-height motion with active screening, use the pressure operator
-$H$ of the current projection. Write $w$ for the normalized cell volumes
-and $c$ for the cap area fractions accumulated by owner cell. The frozen
+$H$ with the final active-branch tangent of the projection. Write $w$
+for the normalized cell volumes and $c$ for the cap area fractions
+accumulated by owner cell. The frozen
 response to replacing a distributed volume defect with a cap sweep solves
 
 $$
@@ -287,6 +311,10 @@ Hq+c f=w,\qquad c^T q=0.
 $$
 
 An additional grounded right-hand side $c$ uses the same border as $w$.
+Test the change in this equation at the final pressure tangent. If it
+exceeds the linear tolerance on the volume weights, refresh the
+sensitivity only when proposing a height move. This extra cap solve
+does not change the pressure projection or call the source provider.
 The resulting fraction $f$ gives $\Delta h=f r/A$. Transfer the pressure
 guess using $q/f$ times the actual cap volume rate change, so a bounded
 or rounded elevation uses the corresponding pressure increment. The

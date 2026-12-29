@@ -179,8 +179,17 @@ double LowMachMixtureSolver::Implementation::LowMachPreview::update_projected_st
                     {
                         const double dp = trial.cells[c].mechanical_pressure -
                                           history.thermodynamic_guess.cells[c].mechanical_pressure;
-                        carrier_change = std::max(
-                            carrier_change, std::abs(dp) * momentum.volume_susceptibility[c] / trial_volume(cell));
+                        double compression = std::abs(dp) * momentum.volume_susceptibility[c];
+                        const auto& step = *vented->coupled;
+                        if (!step.active_compliance.empty())
+                        {
+                            // Keep the original roundoff check and account for
+                            // any steeper branch traversed by this correction.
+                            const auto phases = std::span(step.response).subspan(c * np, np);
+                            compression = std::max(
+                                compression, std::abs(vented_detail::gas_change(phases, step.fixed_compliance[c], dp)));
+                        }
+                        carrier_change = std::max(carrier_change, compression / trial_volume(cell));
                     }
                     for (size_t a = 0; a < np; ++a)
                     {
@@ -307,7 +316,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
             step.level_absolute_volume + step.level_relative * level_scale,
             d->options.volume_relative_tolerance * volume.mesh_volume_m3});
         // The projection removes the compatible spatial modes. The remaining volume rate
-        // includes the linearized pressure response, and is only a predictor for the next
+        // includes the integrated pressure response, and is only a predictor for the next
         // height. The measured EOS volume still controls acceptance.
         const double predicted = dt * projected.vented_volume_rate_defect;
         check(std::isfinite(predicted), "Nonfinite coupled projected volume correction.");
@@ -366,6 +375,14 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
                 turbulent_thermal_residual);
             if (current.iteration > 0 && !converged && step.screening && eqmom_sources)
                 step.damp_restage_pressure(trial, *eqmom_sources);
+            if (step.refresh_cap)
+            {
+                auto* timing = height_timing_detail::current;
+                linear_timing_detail::Scope linear_work(timing ? &timing->pressure : nullptr);
+                height_timing_detail::Timer timer(&LowMachHeightTiming::projection_seconds);
+                step.refresh_cap(step.cap);
+                step.refresh_cap = {};
+            }
             step.residual = volume_move && converged ? volume.volume_residual_m3 : predicted;
             return Outcome::Restage;
         }

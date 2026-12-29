@@ -291,7 +291,7 @@ void LowMachMixtureSolver::Implementation::PressureClosure::solve(double pressur
                                                                            : conditioned_temperature_resolution[c],
                                 capillary ? std::span(capillary_seeds[c])
                                           : std::span<qbmm_capillary_detail::PressureSeeds>{},
-                                eqmom_sources, c);
+                                eqmom_sources, c, vented && vented->coupled);
                         local_volume += thermal[c].volume;
                         local_derivative += thermal[c].derivative;
                     }

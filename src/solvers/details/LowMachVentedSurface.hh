@@ -4,18 +4,14 @@
 #pragma once
 
 #include "solvers/LowMachMixtureSolver.hh"
+#include "solvers/details/LowMachGasResponse.hh"
 #include "utils/CompensatedSum.hh"
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <functional>
 #include <optional>
 #include <vector>
-
-namespace SimpleFluid::Reacting::eqmom_native_detail
-{
-struct SourceReceipt;
-struct SourceBatch;
-} // namespace SimpleFluid::Reacting::eqmom_native_detail
 
 namespace SimpleFluid::Reacting::vented_detail
 {
@@ -100,20 +96,19 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
         double fraction = 0.;
         std::vector<double> pressure_per_rate;
     } cap;
+    // Valid only between projection and the height decision on this frame.
+    std::function<void(CapResponse&)> refresh_cap;
     int evaluations = 0;
     double volume_absolute = 0., volume_relative = 0.;
     double level_absolute_volume = 0., level_relative = 0.;
     double area = 0., lower = 0., upper = 0.;
     double residual = 0.;
-    struct GasResponse
-    {
-        double pressure = 0., source_mass = 0., specific_volume = 0., slope = 0.;
-        double shutoff_slope = 0.;
-        bool occupied = false, forming = false;
-        double update_forming(double p, double source, double mass, double volume, double fixed_compliance,
-            const eqmom_native_detail::SourceReceipt& receipt, const SpeciesCatalog& catalog);
-        double update(double p, double source, double mass, double volume, double fixed_compliance, bool producing);
-    };
+    using GasResponse = vented_detail::GasResponse;
+    bool predict = false;
+    double pressure_tolerance = 0.;
+    std::vector<PressureInterval> intervals;
+    std::vector<double> fixed_compliance;
+    std::vector<double> active_compliance; ///< Final tangent for the uniform-column fallback, if a branch changed.
     std::vector<GasResponse> response;
     // The column depth divided by the distance travelled in dt by
     // a pressure disturbance. Remains active across phase switches.
@@ -123,6 +118,22 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
     void damp_restage_pressure(Flow::State& guess, const eqmom_native_detail::SourceBatch& sources) const;
     void update_screening(
         const Mesh& mesh, const Flow::State& accepted, std::span<const double> susceptibility, double dt);
+
+    // A cold frame cannot continue the last pressure fit. Keep the shared
+    // outer budget and geometric bounds across all restaging attempts.
+    void reset_pressure_response()
+    {
+        predict = false;
+        intervals.clear();
+        response.clear();
+        fixed_compliance.clear();
+        active_compliance.clear();
+        cap = {};
+        refresh_cap = {};
+        screening.reset();
+        stable_response = false;
+        support_changed = true;
+    }
 
     [[nodiscard]] bool can_move(double elevation, double correction) const
     {

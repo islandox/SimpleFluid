@@ -341,7 +341,7 @@ std::vector<EqmomEquilibriumPhaseClosure> conditioned_phase_closures(
 
 ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Options& options, const SourceBatch* sources,
     std::size_t owned_cell, std::span<const double> advected_volumes, double pressure,
-    std::optional<double> conditioned_total_energy, std::span<double> temperature_resolution)
+    std::optional<double> conditioned_total_energy, std::span<double> temperature_resolution, bool capture_inventory)
 {
     if (!(pressure > 0 && std::isfinite(pressure)))
         throw EqmomCaloricRangeError("Native sectional EQMOM needs positive carrier pressure.");
@@ -352,12 +352,15 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
     result.viscosities.resize(count);
     result.caloric_scales.resize(count);
     result.replay_external_energy.resize(count);
+    if (capture_inventory)
+        result.gas_inventory.resize(count);
     int rounding = std::fegetround();
     // Each pressure probe owns source-free stocks and borrows the immutable receipt chain otherwise.
     std::vector<std::optional<SourceStock>> owned_stocks(sources ? 0 : count);
     std::vector<const SourceStock*> stocks(count);
     std::size_t last_primary = count;
     EqmomEquilibriumPhaseSample final_sample{};
+    EqmomCapillaryFamilyState final_family;
     NativeSum energy, work_volume, external_energy, external_tangent;
     for (std::size_t a = 0; a < count; ++a)
     {
@@ -467,6 +470,8 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
             final_sample = make_phase_sample(evaluated.final.family);
         result.volume = evaluated.final.total_volume_m3;
         result.derivative = -evaluated.final.compressibility_m3_per_Pa;
+        if (capture_inventory && a == last_primary)
+            final_family = std::move(evaluated.final.family);
     }
     NativeSum work;
     for (std::size_t a = 0; a < count; ++a)
@@ -480,8 +485,30 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
         qbmm_capillary_detail::observe_rounding(&rounding);
         const bool reuse = a == last_primary && rounding >= 0 &&
                            (!sources || exact_final_stock(*family(options, a), result.cell, a, *stocks[a]));
-        const auto physical = reuse ? phase_caloric(final_sample, phase.temperature, phase.absolute_pressure)
-                                    : sample_accepted_phase(result.cell, options, a);
+        PhaseCaloricState physical;
+        if (capture_inventory && stocks[a])
+        {
+            // Reuse exactly the quadrature supplying the final caloric sample.
+            // Earlier families must be sampled at the final shared temperature.
+            const auto& schema = *family(options, a);
+            auto anchor = reuse ? std::move(final_family)
+                                : sample_family(result.cell, options, a, make_stock(schema, result.cell, a),
+                                      phase.temperature, phase.absolute_pressure);
+            physical = phase_caloric(
+                reuse ? final_sample : make_phase_sample(anchor), phase.temperature, phase.absolute_pressure);
+            const auto& law = tension(options, a);
+            // The capillary solver deliberately skips both providers for
+            // an empty family. Do not turn an absent sample into zero tension.
+            if (!anchor.occupied && !law.identically_zero)
+                anchor.surface_tension_N_per_m = std::numeric_limits<double>::quiet_NaN();
+            result.gas_inventory[a] =
+                vented_detail::GasInventory::capture(schema, anchor, *phase.thermodynamics, pressure, *seed,
+                    law.identically_zero ? QbmmCapillaryBranchOptions{} : options.eqmom_model.capillary_branch,
+                    thermal_domain(options, law));
+        }
+        else
+            physical = reuse ? phase_caloric(final_sample, phase.temperature, phase.absolute_pressure)
+                             : sample_accepted_phase(result.cell, options, a);
         result.viscosities[a] = physical.viscosity;
         result.caloric_scales[a] = physical.caloric_scale;
         const double phase_work = -pressure * (result.volumes[a] - advected_volumes[a]);

@@ -52,7 +52,7 @@ void CoupledStep::update_screening(
             {
                 for (const auto& phase : accepted.cells[c].phases)
                     mass += low_mach_detail::phase_mass(phase);
-                compliance += susceptibility[c];
+                compliance += active_compliance.empty() ? susceptibility[c] : active_compliance[c];
             }
             const bool forming = std::ranges::any_of(response, &GasResponse::forming);
             local = {mass.value(), compliance.value(), double(support_changed), double(forming)};

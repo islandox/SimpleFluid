@@ -5,6 +5,7 @@
 
 #include "MoM/EqmomThermalReplay.hh"
 #include "equations/PressureConditionedThermal.hh"
+#include "solvers/details/LowMachFilmResponse.hh"
 
 namespace SimpleFluid::Reacting
 {
@@ -31,6 +32,7 @@ struct SourceReceipt
     double count_change = 0; ///< Signed physical count from allocations, before endpoint rounding.
     std::size_t refinements = 0;
     bool reused_substep_schedule = false;
+    std::vector<vented_detail::SegmentTransfer> segment_transfers; ///< Preview-local predictor, never archived.
 };
 
 // Fixed reference in channel units, or a mass tolerance for an aggregate

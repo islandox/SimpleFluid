@@ -43,6 +43,11 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
   if(TEST_NAME STREQUAL "testLowMachEqmomPlanarAlgebraicSlip")
     target_sources(${TEST_NAME} PRIVATE EqmomPlanarAlgebraicEscapeTests.cc)
   endif()
+  if(TEST_NAME STREQUAL "testLowMachPressurePredictor")
+    target_sources(${TEST_NAME} PRIVATE LowMachGasResponseTests.cc LowMachGasInventoryTests.cc LowMachFilmResponseTests.cc
+      ../../MoM/quadratures/details/EqmomSegmentCoordinate.cc
+      ../details/LowMachGasResponse.cc ../details/LowMachGasInventory.cc ../details/LowMachFilmResponse.cc)
+  endif()
   if(TEST_NAME STREQUAL "testLowMachFaceTransportAdapter")
     # Exercise the private adapter directly without exporting it from the DSO.
     target_sources(${TEST_NAME} PRIVATE ../details/LowMachFaceTransportAdapter.cc)
@@ -66,6 +71,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       ${eqmom_test_recovery_sources}
       ../../MoM/EqmomThermalReplay.cc
       ../details/LowMachGasResponse.cc
+      ../details/LowMachGasInventory.cc
       ../details/LowMachEqmomNativeThermal.cc)
   endif()
   if(TEST_NAME STREQUAL "testLowMachQbmmKineticTransport")
@@ -360,6 +366,18 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
         LABELS "mpi;low_mach;reacting;ale;multi_region;eqmom;conservation;integration" TIMEOUT 600)
       if(TEST "${test}")
         set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=${ranks}")
+      endif()
+    endforeach()
+  elseif(TEST_NAME STREQUAL "testLowMachPressurePredictor")
+    simplefluid_discover_tests(${TEST_NAME}
+      PROPERTIES LABELS "low_mach\;eqmom\;pressure"
+        TIMEOUT 60 ENVIRONMENT "SIMPLEFLUID_PREDICTOR_RANKS=1")
+    foreach(ranks IN ITEMS 2 4)
+      set(test "LowMachPressurePredictor_${ranks}procs")
+      simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS ${ranks}
+        LABELS "mpi;low_mach;eqmom;pressure;empty_rank" TIMEOUT 60)
+      if(TEST "${test}")
+        set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_PREDICTOR_RANKS=${ranks}")
       endif()
     endforeach()
   elseif(TEST_NAME STREQUAL "testLowMachVentedSurfaceEscape")

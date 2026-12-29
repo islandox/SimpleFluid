@@ -16,6 +16,8 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     details/LowMachPreviewSources.cc
     details/LowMachPreviewMomentum.cc
     details/LowMachGasResponse.cc
+    details/LowMachGasInventory.cc
+    details/LowMachFilmResponse.cc
     details/LowMachPreviewProjection.cc
     details/LowMachCaloricRecovery.cc
     details/LowMachConservation.cc

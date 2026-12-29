@@ -276,7 +276,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_stat
     const bool warm = heights && heights->latest &&
                       heights->prepare(mesh, d->options, accepted, *vented, *ale, dt, force.value_or(Vector{}));
     if (!warm && vented && vented->coupled)
-        vented->coupled->support_changed = true;
+        vented->coupled->reset_pressure_response();
     prepare_accepted_caloric_state(warm);
     std::vector<double> conductivity_guess;
     if (warm)

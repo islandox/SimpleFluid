@@ -5,6 +5,7 @@
 
 #include "MoM/details/EqmomThermalClosures.hh"
 #include "solvers/LowMachMixtureSolver.hh"
+#include "solvers/details/LowMachGasInventory.hh"
 
 namespace SimpleFluid::Reacting::eqmom_native_detail
 {
@@ -19,6 +20,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL ThermalRecovery
     LowMachMixtureSolver::CellState cell;
     std::vector<double> volumes, viscosities, caloric_scales, replay_external_energy;
     double volume = 0, derivative = 0, work = 0, work_magnitude = 0, pressure_operands = 0;
+    std::vector<vented_detail::GasInventory> gas_inventory;
 };
 
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL ThermodynamicBounds pressure_temperature_bounds(
@@ -46,5 +48,6 @@ struct SIMPLEFLUID_SOLVERS_LOCAL ThermalRecovery
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL ThermalRecovery recover_work(const LowMachMixtureSolver::CellState& cell,
     const LowMachMixtureSolver::Options& options, const SourceBatch* sources, std::size_t owned_cell,
     std::span<const double> advected_volumes, double carrier_pressure,
-    std::optional<double> conditioned_total_energy = {}, std::span<double> temperature_resolution = {});
+    std::optional<double> conditioned_total_energy = {}, std::span<double> temperature_resolution = {},
+    bool capture_inventory = false);
 } // namespace SimpleFluid::Reacting::eqmom_native_detail

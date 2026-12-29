@@ -18,6 +18,7 @@
 
 #define SIMPLEFLUID_HAVE_EQMOM_FROZEN_MASS_FILM_LAW 1
 #define SIMPLEFLUID_HAVE_EQMOM_FILM_ENCLOSURE 1
+#define SIMPLEFLUID_HAVE_EQMOM_FILM_PRESSURE_PARTIAL 1
 
 namespace SimpleFluid::Reacting::eqmom_source_detail
 {
@@ -58,6 +59,21 @@ public:
     [[nodiscard]] FrozenMassFilmLaw with_enclosure(Enclosure bounds) const;
     [[nodiscard]] const Enclosure* enclosure() const noexcept;
 
+    // Optional pressure-predictor metadata at frozen donor mass and regime.
+    // Keep k*A fixed in the pool linearization. The equilibrium derivative
+    // is with respect to the carrier pressure, including any Laplace factor.
+    struct PressurePartial
+    {
+        double coefficient_area_m3_per_s;
+        double equilibrium_mol_per_m3_per_Pa;
+        // Split film needs the original coefficients to reconstruct the
+        // midpoint evaluation mass without calling the physical law again.
+        std::optional<EqmomFilmValues> initial = {};
+    };
+    using PressureProvider = std::function<PressurePartial(double, std::uint32_t)>;
+    [[nodiscard]] FrozenMassFilmLaw with_pressure_partial(PressureProvider provider) const;
+    [[nodiscard]] const PressureProvider* pressure_partial() const noexcept;
+
     bool matches(const FrozenMassFilmLaw& other) const
     {
         return law_ == other.law_ || evaluator().matches(other.evaluator());
@@ -88,10 +104,34 @@ private:
         bool matches(const Evaluator& other) const override { return source->matches(other); }
     };
 
-    const Evaluator& evaluator() const
+    // The enclosure, when present, stays outermost. The derivative is
+    // invisible to the physical coefficient and reuse identity.
+    struct Differentiable final : Evaluator
+    {
+        std::shared_ptr<const Evaluator> source;
+        PressureProvider partial;
+        Differentiable(std::shared_ptr<const Evaluator> input, PressureProvider provider)
+            : source(std::move(input)), partial(std::move(provider))
+        {
+        }
+        EqmomFilmValues evaluate(double mass, std::uint32_t regime) const override
+        {
+            return source->evaluate(mass, regime);
+        }
+        bool matches(const Evaluator& other) const override { return source->matches(other); }
+    };
+
+    const std::shared_ptr<const Evaluator>& unbounded() const noexcept
     {
         const auto* bounded = dynamic_cast<const Bounded*>(law_.get());
-        return bounded ? *bounded->source : *law_;
+        return bounded ? bounded->source : law_;
+    }
+
+    const Evaluator& evaluator() const
+    {
+        const auto& raw = unbounded();
+        const auto* differentiated = dynamic_cast<const Differentiable*>(raw.get());
+        return differentiated ? *differentiated->source : *raw;
     }
 
     template<class Value> static bool same_input(Value a, Value b)
@@ -142,6 +182,25 @@ inline const FrozenMassFilmLaw::Enclosure* FrozenMassFilmLaw::enclosure() const 
 {
     const auto* bounded = dynamic_cast<const Bounded*>(law_.get());
     return bounded ? &bounded->bounds : nullptr;
+}
+
+inline FrozenMassFilmLaw FrozenMassFilmLaw::with_pressure_partial(PressureProvider provider) const
+{
+    FrozenMassFilmLaw result = *this;
+    const auto& raw = unbounded();
+    const auto* prior = dynamic_cast<const Differentiable*>(raw.get());
+    result.law_ = prior ? prior->source : raw;
+    if (provider)
+        result.law_ = std::make_shared<const Differentiable>(result.law_, std::move(provider));
+    if (const auto* bounds = enclosure())
+        result.law_ = std::make_shared<const Bounded>(result.law_, *bounds);
+    return result;
+}
+
+inline const FrozenMassFilmLaw::PressureProvider* FrozenMassFilmLaw::pressure_partial() const noexcept
+{
+    const auto* differentiated = dynamic_cast<const Differentiable*>(unbounded().get());
+    return differentiated ? &differentiated->partial : nullptr;
 }
 
 using StageEvents = std::function<EqmomEventBatch(const CellSpeciesState&, double start_time_s, double duration_s)>;

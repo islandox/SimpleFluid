@@ -5,6 +5,7 @@
 
 #include "equations/PressureConditionedThermal.hh"
 #include "solvers/LowMachMixtureSolver.hh"
+#include "solvers/details/LowMachGasInventory.hh"
 #include "solvers/details/LowMachQbmmCapillaryRecovery.hh"
 #include "utils/export_helper.hh"
 #include <cstddef>
@@ -30,6 +31,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CaloricCell
     std::vector<double> viscosities, caloric_scales;
     std::vector<double> sectional_source_energy;
     double sectional_reservoir_energy = 0.;
+    std::vector<vented_detail::GasInventory> gas_inventory;
 };
 
 // U_new+p_new*V_new = U_adv+source+p_new*V_adv owns actual phase-volume work once.
@@ -38,5 +40,6 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CaloricCell
     bool check_exact_enthalpy_seed, const FrozenInterphasePlan* conditioned_plan = nullptr,
     std::span<const double> caloric_energy_target = {}, std::span<double> temperature_resolution = {},
     std::span<qbmm_capillary_detail::PressureSeeds> capillary_seeds = {},
-    const eqmom_native_detail::SourceBatch* eqmom_sources = nullptr, std::size_t owned_cell = 0);
+    const eqmom_native_detail::SourceBatch* eqmom_sources = nullptr, std::size_t owned_cell = 0,
+    bool capture_inventory = false);
 } // namespace SimpleFluid::Reacting::low_mach_detail

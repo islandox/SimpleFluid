@@ -8,6 +8,8 @@
 #include "solvers/details/LinearSolveTiming.hh"
 #include "solvers/details/LowMachConservation.hh"
 #include "solvers/details/LowMachEqmomNativeSources.hh"
+#include "solvers/details/LowMachEqmomNativeThermal.hh"
+#include "solvers/details/LowMachGasResponse.hh"
 #include "solvers/details/LowMachHeightTiming.hh"
 #include "solvers/details/LowMachHydrostatic.hh"
 #include "solvers/details/LowMachPressureClosure.hh"
@@ -299,9 +301,6 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::finish_face_momentum(
     receipt.drift_momentum_flux = drift_flux;
 }
 
-// Estimate the pressure response of gas appearance from two actual source
-// sweeps. Use only stabilizing secants, and retain the last resolved slope
-// when differencing nearby pressures would amplify roundoff.
 void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
     const CorrectorState& current, PressureClosure& closure, MomentumState& momentum)
 {
@@ -321,20 +320,29 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
     // A newly produced population can disappear again at the very next
     // pressure iterate. Latch the response across switches on every rank.
     auto* coupled = vented ? vented->coupled : nullptr;
+    const bool predict = coupled && has_eqmom;
+    if (coupled)
+        coupled->predict = predict;
     if (coupled && has_eqmom && !coupled->screening)
     {
         bool produced = false;
         for (size_t c = 0; c < nc; ++c)
             for (size_t a = 0; a < np; ++a)
-                produced |= source_stage_detail::number_packet(sources, c, a) > 0.;
+                produced |= source_stage_detail::number_packet(sources, c, a) > 0. ||
+                            (eqmom_sources && eqmom_sources->cells[c][a] && eqmom_sources->cells[c][a]->births > 0.);
         if (d->maximum(double(produced)) > 0.)
             coupled->screening = 0.;
     }
     collective_detail::collective_local_validation(mesh, "Low-Mach EOS transport candidate",
         [&]
         {
-            if (coupled && coupled->screening)
+            if (predict)
+            {
+                coupled->intervals.resize(nc);
+                coupled->pressure_tolerance = d->options.volume_relative_tolerance / 64.;
                 coupled->response.resize(nc * np);
+                coupled->fixed_compliance.resize(nc);
+            }
             for (size_t c = 0; c < nc; ++c)
             {
                 const LO cell = static_cast<LO>(c);
@@ -371,6 +379,22 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                 momentum.occupancy = std::max(momentum.occupancy, std::abs(thermal[c].volume - volume) / volume);
                 if (vented)
                 {
+                    if (predict)
+                    {
+                        coupled->fixed_compliance[c] = momentum.volume_susceptibility[c];
+                        const double p = trial.thermodynamic_pressure + trial.cells[c].mechanical_pressure;
+                        auto& bounds = coupled->intervals[c];
+                        bounds = {volume, -p, std::numeric_limits<double>::max()};
+                        for (size_t a = 0; a < np; ++a)
+                        {
+                            const auto& phase = trial.cells[c].phases[a];
+                            if (phase.temperature == 0.)
+                                continue;
+                            const auto domain = eqmom_native_detail::pressure_temperature_bounds(d->options, phase, a);
+                            bounds.lower = std::max(bounds.lower, domain.minimum_pressure - p);
+                            bounds.upper = std::min(bounds.upper, domain.maximum_pressure - p);
+                        }
+                    }
                     momentum.compatible_occupancy = std::max(momentum.compatible_occupancy,
                         std::abs(std::fma(-vented_volume_ratio, volume, thermal[c].volume)) / volume);
                     for (size_t a = 0; a < np; ++a)
@@ -382,10 +406,12 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                             continue;
                         }
                         local_gas_volume += phase_volume;
-                        if (!coupled || !coupled->screening)
+                        if (!predict)
                             continue;
-                        // Only the projection Jacobian changes. The target, measured
-                        // volumes, pressure work and physical residuals remain intact.
+                        // Nonsectional stocks remain in the recovered background.
+                        // Source packets supply only the pressure predictor.
+                        if (!d->options.eqmom_families[a])
+                            continue;
                         const auto& phase = trial.cells[c].phases[a];
                         const auto& catalog = phase.thermodynamics->catalog();
                         const auto& species = catalog.species();
@@ -395,24 +421,35 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                         const auto& guess = history.thermodynamic_guess.cells[c];
                         auto& response = coupled->response[c * np + a];
                         const double mass = phase_mass(phase);
-                        const bool forming = eqmom_sources && eqmom_sources->cells[c][a] &&
-                                             eqmom_sources->cells[c][a]->births > 0. && source_mass.value() > 0.;
-                        coupled->support_changed |= response.occupied != (mass > 0.) || response.forming != forming ||
+                        const auto* receipt =
+                            eqmom_sources && eqmom_sources->cells[c][a] ? &*eqmom_sources->cells[c][a] : nullptr;
+                        const bool was_forming = response.forming;
+                        coupled->support_changed |= response.occupied != (mass > 0.) ||
                                                     (response.source_mass > 0.) != (source_mass.value() > 0.) ||
                                                     (response.source_mass < 0.) != (source_mass.value() < 0.);
-                        response.occupied = mass > 0.;
-                        // At onset the liquid pressure seen by the birth law can
-                        // still lag the projected mechanical pressure. Pair the
-                        // mass sample with the rate input on that first sweep too.
-                        const double p =
-                            forming ? guess.phases.at(eqmom_sources->dissolved_phase).absolute_pressure
-                                    : history.thermodynamic_guess.thermodynamic_pressure + guess.mechanical_pressure;
-                        momentum.volume_susceptibility[c] +=
-                            forming ? response.update_forming(p, source_mass.value(), mass, phase_volume,
-                                          -thermal[c].derivative, *eqmom_sources->cells[c][a], catalog)
-                                    : response.update(
-                                          p, source_mass.value(), mass, phase_volume, -thermal[c].derivative, false);
+                        const double carrier =
+                            history.thermodynamic_guess.thermodynamic_pressure + guess.mechanical_pressure;
+                        {
+                            const std::span<const vented_detail::SegmentTransfer> transfers =
+                                receipt ? std::span(receipt->segment_transfers)
+                                        : std::span<const vented_detail::SegmentTransfer>{};
+                            const double p = receipt && receipt->births > 0.
+                                                 ? guess.phases.at(eqmom_sources->dissolved_phase).absolute_pressure
+                                                 : carrier;
+                            response.sample_segments(std::move(thermal[c].gas_inventory[a]), transfers, p,
+                                -thermal[c].derivative, receipt, catalog, coupled->screening.has_value());
+                            auto& bounds = coupled->intervals[c];
+                            const auto& stock = response.inventory;
+                            bounds.lower = std::max(bounds.lower, stock.minimum_pressure - stock.pressure);
+                            bounds.upper = std::min(bounds.upper, stock.maximum_pressure - stock.pressure);
+                            response.occupied = mass > 0.;
+                            response.source_mass = source_mass.value();
+                        }
+                        coupled->support_changed |= was_forming != response.forming;
                     }
+                    if (predict)
+                        momentum.volume_susceptibility[c] = vented_detail::gas_slope(
+                            std::span(coupled->response).subspan(c * np, np), coupled->fixed_compliance[c], 0.);
                 }
                 local_work += thermal[c].work;
                 local_work_magnitude += thermal[c].work_magnitude;

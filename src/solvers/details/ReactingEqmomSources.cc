@@ -5,6 +5,7 @@
 #include "MoM/details/EqmomNodePreview.hh"
 #include "MoM/details/EqmomThermalClosures.hh"
 #include "solvers/details/LowMachConditionedThermal.hh"
+#include "solvers/details/LowMachFilmResponse.hh"
 #include "solvers/details/LowMachQbmmConfiguration.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "utils/Require.hh"
@@ -654,17 +655,27 @@ const EqmomBetaReductionPolicy* reduction_policy(const Solver::Options& flow, co
 }
 
 AdvancedFamily advance_family(const EqmomPopulationSchema& family, std::size_t cell, const CellSpeciesState& donor,
-    SourceReceipt& receipt, const EqmomEventBatch& events, const std::optional<EqmomSubstepControls>& controls,
+    SourceReceipt& receipt, const EqmomEventBatch& events, const ReactingMixtureOptions& options,
     const EqmomBetaReductionPolicy* policy, SubstepSchedule* schedule)
 {
+    const auto& controls = options.eqmom_substep_controls;
     AdvancedFamily result;
     SourceSummary summary(family, result.mass);
+    const bool coupled = options.vented_surface && options.vented_surface->height_coupling ==
+                                                       MixtureVentedSurfaceOptions::HeightCoupling::CoupledPicard;
+    vented_detail::FilmResponse response(family, events, coupled, &donor);
+    const auto accept = [&](auto& stage)
+    {
+        // Thermal compaction can replace per-segment donor packets by
+        // family totals. Observe the accepted physical allocations first.
+        response.accept(*stage);
+        summary.accept(stage);
+    };
     const auto& population = receipt.predecessor.population;
     if (controls)
-        result.advance =
-            eqmom_source_detail::advance_window_substepped(family, donor, population, events, *controls, {}, schedule,
-                policy, false, nullptr, &result.material, eqmom_source_detail::PositiveRulePolicy::KernelAdapted,
-                nullptr, nullptr, [&](auto& stage) { summary.accept(stage); });
+        result.advance = eqmom_source_detail::advance_window_substepped(family, donor, population, events, *controls,
+            {}, schedule, policy, false, nullptr, &result.material,
+            eqmom_source_detail::PositiveRulePolicy::KernelAdapted, nullptr, nullptr, accept);
     else
         result.advance = eqmom_source_detail::advance_once(
             family, donor, population, events, {}, policy, false, nullptr, &result.material);
@@ -676,7 +687,8 @@ AdvancedFamily advance_family(const EqmomPopulationSchema& family, std::size_t c
     require(result.material.size() == advanced.replay.size(), "EQMOM material and thermal replay schedules differ.");
     if (!controls)
         for (auto& step : result.advance.replay)
-            summary.accept(step);
+            accept(step);
+    receipt.segment_transfers = response.finish();
     receipt.refinements = advanced.refinements;
     receipt.replay = std::move(result.advance.replay);
     summary.publish(receipt, result.gross);
@@ -760,8 +772,7 @@ void apply_sources(const Solver::Options& flow, const ReactingMixtureOptions& op
         RateState rates;
         const auto events =
             prepare_family(flow, options, context.transport, cell, p, guess, donor, raw, schedule, receipt, rates);
-        auto result =
-            advance_family(family, cell, donor, receipt, events, options.eqmom_substep_controls, policy, schedule);
+        auto result = advance_family(family, cell, donor, receipt, events, options, policy, schedule);
         publish_family(options, family, cell, p, guess, donor, raw, sums, gross, batch, receipt, result);
     }
     batch.final_moles[cell] = phase_moles(guess);
@@ -774,12 +785,11 @@ void apply_source_wave(const Solver::Options& flow, const ReactingMixtureOptions
     SourceBatch& batch, SourceSchedules& schedules, eqmom_source_detail::EqmomNodePreview& node)
 {
     const auto& family = *flow.eqmom_families[phase];
-    const auto& controls = options.eqmom_substep_controls;
     const auto* policy = reduction_policy(flow, options);
-    const auto integrate = [&family, &controls, policy](std::size_t c, const CellSpeciesState& donor, SourceJob& job)
+    const auto integrate = [&family, &options, policy](std::size_t c, const CellSpeciesState& donor, SourceJob& job)
     {
         job.result = advance_family(
-            family, c, donor, job.receipt, job.events, controls, policy, job.schedule ? &*job.schedule : nullptr);
+            family, c, donor, job.receipt, job.events, options, policy, job.schedule ? &*job.schedule : nullptr);
     };
     std::vector<Solver::CellState> guesses;
     std::vector<SourceJob> jobs;

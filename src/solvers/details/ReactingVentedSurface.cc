@@ -510,9 +510,7 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
         catch (const vented_detail::ProjectedPressureOutsideDomain& failure)
         {
             // The planar transaction has already restored the accepted frame.
-            step.response.clear();
-            step.cap = {};
-            step.screening.reset();
+            step.reset_pressure_response();
             const double next = search.retry(elevation, failure.volume_residual, index);
             if (next == elevation || index + 1 == controls.maximum_height_iterations)
                 throw std::domain_error(failure.what());

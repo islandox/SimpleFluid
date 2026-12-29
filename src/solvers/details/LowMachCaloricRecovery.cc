@@ -80,7 +80,7 @@ void reconcile_sectional_energy(PressureConditionedThermalEvaluation& conditione
 CaloricCell recover_sectional(const Solver::CellState& transported, std::span<const double> advected_volumes,
     double pressure, const Solver::Options& options, const FrozenInterphasePlan* conditioned_plan,
     std::span<const double> caloric_energy_target, std::span<double> temperature_resolution,
-    const eqmom_native_detail::SourceBatch* sources, std::size_t owned_cell)
+    const eqmom_native_detail::SourceBatch* sources, std::size_t owned_cell, bool capture_inventory)
 {
     try
     {
@@ -94,7 +94,7 @@ CaloricCell recover_sectional(const Solver::CellState& transported, std::span<co
             conditioned_total_energy = evaluated.total_energy;
         }
         auto recovered = eqmom_native_detail::recover_work(transported, options, sources, owned_cell, advected_volumes,
-            pressure, conditioned_total_energy, temperature_resolution);
+            pressure, conditioned_total_energy, temperature_resolution, capture_inventory);
         NativeSum reservoir;
         for (const double energy : recovered.replay_external_energy)
             reservoir += energy;
@@ -103,7 +103,7 @@ CaloricCell recover_sectional(const Solver::CellState& transported, std::span<co
         return {std::move(recovered.cell), std::move(recovered.volumes), recovered.volume, recovered.derivative,
             recovered.work, 0, recovered.work_magnitude, recovered.pressure_operands, std::move(conditioned),
             std::move(recovered.viscosities), std::move(recovered.caloric_scales),
-            std::move(recovered.replay_external_energy), reservoir.value()};
+            std::move(recovered.replay_external_energy), reservoir.value(), std::move(recovered.gas_inventory)};
     }
     catch (const EqmomCaloricRangeError& error)
     {
@@ -445,11 +445,12 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
     const Solver::Options& options, bool check_exact_enthalpy_seed, const FrozenInterphasePlan* conditioned_plan,
     std::span<const double> caloric_energy_target, std::span<double> temperature_resolution,
     std::span<qbmm_capillary_detail::PressureSeeds> capillary_seeds,
-    const eqmom_native_detail::SourceBatch* eqmom_sources, std::size_t owned_cell)
+    const eqmom_native_detail::SourceBatch* eqmom_sources, std::size_t owned_cell, bool capture_inventory)
 {
     if (!options.eqmom_families.empty())
         return recover_sectional(transported, advected_volumes, p0 + transported.mechanical_pressure, options,
-            conditioned_plan, caloric_energy_target, temperature_resolution, eqmom_sources, owned_cell);
+            conditioned_plan, caloric_energy_target, temperature_resolution, eqmom_sources, owned_cell,
+            capture_inventory);
     if (!conditioned_plan && qbmm_detail::active_capillarity(options))
         return recover_capillary(
             transported, advected_volumes, p0 + transported.mechanical_pressure, options, capillary_seeds);
