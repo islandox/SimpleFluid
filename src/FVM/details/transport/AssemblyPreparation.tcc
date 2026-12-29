@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <exception>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -23,22 +24,19 @@ namespace SimpleFluid::FVM::detail
 {
 
 template<TpetraTypePack Pack>
-void StoredTransportSymbolicPlan<Pack>::refresh_values(const std::vector<row_type>& rows) const
+void StoredTransportSymbolicPlan<Pack>::refresh_values(const std::vector<row_type>& rows,
+    const typename StoredPreparedTransportMatrix<Pack>::host_values_type& values) const noexcept
 {
-    // Tpetra obtains this view through WrappedDualView::getHostView(ReadWrite):
-    // it synchronizes host values and marks them modified for device readers.
-    // Release the view on return before any matrix apply or solver operation.
-    const auto local_matrix = d_matrix->getLocalMatrixHost();
-    for (size_t entry = 0; entry < local_matrix.values.extent(0); ++entry)
+    for (size_t entry = 0; entry < values.extent(0); ++entry)
     {
-        local_matrix.values(entry) = typename Pack::scalar_type{};
+        values(entry) = typename Pack::scalar_type{};
     }
     for (size_t row = 0; row < rows.size(); ++row)
     {
         for (size_t entry = 0; entry < rows[row].values.size(); ++entry)
         {
             // Match setAllToScalar(0) followed by sumIntoLocalValues.
-            local_matrix.values(d_slots[row][entry]) += rows[row].values[entry];
+            values(d_slots[row][entry]) += rows[row].values[entry];
         }
     }
 }
@@ -54,17 +52,18 @@ void StoredTransportSymbolicPlan<Pack>::record(
     d_columns.resize(rows.size());
     d_slots.resize(rows.size());
     // Views stay local to this validated graph snapshot.
-    const auto local_matrix = d_matrix->getLocalMatrixHost();
+    const auto graph = d_graph->getLocalGraphHost();
     for (size_t row = 0; row < rows.size(); ++row)
     {
         d_columns[row] = rows[row].columns;
         auto& slots = d_slots[row];
         slots.clear();
+        slots.reserve(rows[row].columns.size());
         for (const auto column : rows[row].columns)
         {
-            size_t slot = local_matrix.graph.row_map(row);
-            const size_t end = local_matrix.graph.row_map(row + 1);
-            while (slot < end && local_matrix.graph.entries(slot) != column)
+            size_t slot = graph.row_map(row);
+            const size_t end = graph.row_map(row + 1);
+            while (slot < end && graph.entries(slot) != column)
             {
                 ++slot;
             }
@@ -118,24 +117,31 @@ StoredPreparedTransportMatrix<Pack> prepare_stored_transport_matrix(const MeshTy
 
     const int cache_state = cached_matrix.is_null() ? 0 : 1;
     const int plan_state = symbolic_plan == nullptr ? 0 : 1;
-    const int needs_validation = symbolic_plan != nullptr && symbolic_plan->matches(mesh, cached_matrix, rows) ? 0 : 1;
-    // A polygon or reconstructed stencil can exceed the uniform reservation.
-    // Size those graphs per row to avoid padding every cell to the widest one.
+    int needs_validation = 1;
     Teuchos::Array<size_t> widths;
-    std::exception_ptr width_error;
-    if (!cache_state &&
-        std::ranges::any_of(rows, [entries_per_row](const auto& row) { return row.columns.size() > entries_per_row; }))
-        width_error = SimpleFluid::detail::capture_local_failure(
-            [&]
+    std::optional<typename StoredPreparedTransportMatrix<Pack>::host_values_type> values;
+    const auto preparation_error = SimpleFluid::detail::capture_local_failure(
+        [&]
+        {
+            needs_validation = !symbolic_plan || !symbolic_plan->matches(mesh, cached_matrix, rows);
+            // Acquire the view before agreement, but leave all coefficients
+            // intact if another rank misses or cannot acquire its view.
+            if (!needs_validation)
+                values.emplace(cached_matrix->getLocalValuesHost(Tpetra::Access::ReadWrite));
+            // Reserve wide polygonal and reconstructed rows individually.
+            if (!cache_state && std::ranges::any_of(rows, [entries_per_row](const auto& row)
+                                    { return row.columns.size() > entries_per_row; }))
             {
                 widths.reserve(rows.size());
                 for (const auto& row : rows)
                     widths.push_back(row.columns.size());
-            });
-    const auto cache_states = reduce_transport_validation_state(mesh,
-        std::array<int, 6>{cache_state, -cache_state, plan_state, -plan_state, needs_validation, width_error ? 1 : 0});
+            }
+        });
+    const auto cache_states =
+        reduce_transport_validation_state(mesh, std::array<int, 6>{cache_state, -cache_state, plan_state, -plan_state,
+                                                    needs_validation, preparation_error ? 1 : 0});
     if (cache_states[5])
-        SimpleFluid::detail::throw_collective_failure(width_error,
+        SimpleFluid::detail::throw_collective_failure(preparation_error,
             [] { return std::runtime_error("Transport row storage preparation failed on another rank."); });
     if (cache_states[0] != -cache_states[1])
     {
@@ -147,8 +153,9 @@ StoredPreparedTransportMatrix<Pack> prepare_stored_transport_matrix(const MeshTy
     }
     if (cache_states[4] == 0)
     {
-        return {std::move(cached_matrix), true, true};
+        return {std::move(cached_matrix), true, std::move(values)};
     }
+    values.reset();
     if (cache_states[0] == 0)
     {
         if (!widths.empty())
@@ -232,9 +239,9 @@ Teuchos::RCP<typename Pack::matrix_type> finish_stored_transport_matrix(const Me
     const auto prepared =
         prepare_stored_transport_matrix<Pack>(mesh, std::move(cached_matrix), entries_per_row, rows, symbolic_plan);
     auto matrix = prepared.matrix;
-    if (prepared.symbolic_reuse)
+    if (prepared.symbolic_values)
     {
-        symbolic_plan->refresh_values(rows);
+        symbolic_plan->refresh_values(rows, *prepared.symbolic_values);
         return matrix;
     }
     for (size_t row = 0; row < rows.size(); ++row)
@@ -242,24 +249,27 @@ Teuchos::RCP<typename Pack::matrix_type> finish_stored_transport_matrix(const Me
         add_stored_transport_values<Pack>(prepared, static_cast<typename Pack::local_ordinal_type>(row), rows[row]);
     }
     complete_stored_transport_matrix(prepared);
-    if (symbolic_plan != nullptr && !prepared.reused)
+    if (symbolic_plan != nullptr)
     {
-        // Freeze a graph created here, before any caller can retain a mutable
-        // graph owner. Tpetra rejects structural edits on the resulting matrix.
-        auto frozen = Teuchos::rcp(new matrix_type(matrix->getCrsGraph()));
-        frozen->fillComplete();
-        {
-            const auto original = matrix->getLocalMatrixHost();
-            const auto destination = frozen->getLocalMatrixHost();
-            Kokkos::deep_copy(destination.values, original.values);
-        }
-        matrix = std::move(frozen);
-        symbolic_plan->record(mesh, matrix, rows);
-    }
-    else if (symbolic_plan != nullptr && symbolic_plan->owns(matrix))
-    {
-        // An epoch or operator-column change took the full validation path.
-        symbolic_plan->record(mesh, matrix, rows);
+        // A new graph and its values are still private. The static matrix
+        // can share those values with the temporary owner until it expires.
+        // Stage all row slots before entering another collective or replacing
+        // the caller's last complete plan. External graphs stay unenrolled.
+        std::optional<StoredTransportSymbolicPlan<Pack>> next;
+        SimpleFluid::detail::collective_stage(
+            *mesh.owned_cell_map()->getComm(),
+            [] { return std::runtime_error("Transport graph recording failed on another rank."); },
+            [&]
+            {
+                if (!prepared.reused)
+                    matrix = Teuchos::rcp(new matrix_type(*matrix, matrix->getCrsGraph()));
+                if (!prepared.reused || symbolic_plan->owns(matrix))
+                    next.emplace().record(mesh, matrix, rows);
+            });
+        if (!prepared.reused)
+            matrix->fillComplete();
+        if (next)
+            *symbolic_plan = std::move(*next);
     }
     return matrix;
 }
@@ -326,7 +336,7 @@ void evaluate_stored_vector_gradients(const VectorCellFieldStored<Pack, MeshType
                     for (size_t component = 0; component < 3; ++component)
                     {
                         const auto component_delta = static_cast<typename Pack::scalar_type>(term.value[component]) -
-                                                    field_data(cell_lid, component);
+                                                     field_data(cell_lid, component);
                         gradient[component].x += term.basis.x * component_delta;
                         gradient[component].y += term.basis.y * component_delta;
                         gradient[component].z += term.basis.z * component_delta;

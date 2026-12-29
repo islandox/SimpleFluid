@@ -5,6 +5,7 @@
 #include "FVM/TransportSystem.hh"
 #include "geometry/MeshHandle.hh"
 #include <cstdint>
+#include <new>
 
 namespace SimpleFluid::test::transport_providers
 {
@@ -27,6 +28,33 @@ struct EpochMesh
     auto overlap_cell_map() const { return mesh.overlap_cell_map(); }
     auto num_owned_cells() const { return mesh.num_owned_cells(); }
     auto geometry_epoch() const { return epoch; }
+};
+
+/** Inject a local failure while recording or refreshing a transport plan. */
+struct FailingPlanPack : Pack
+{
+    struct matrix_type : Pack::matrix_type
+    {
+        using Base = Pack::matrix_type;
+        using Base::Base;
+        using Base::getLocalValuesHost;
+        static inline thread_local bool reject_record = false;
+        static inline thread_local bool reject_refresh = false;
+
+        auto getCrsGraph() const
+        {
+            if (reject_record && isStaticGraph())
+                throw std::bad_alloc();
+            return Base::getCrsGraph();
+        }
+
+        auto getLocalValuesHost(Tpetra::Access::ReadWriteStruct access)
+        {
+            if (reject_refresh)
+                throw std::bad_alloc();
+            return Base::getLocalValuesHost(access);
+        }
+    };
 };
 } // namespace SimpleFluid::test::transport_providers
 

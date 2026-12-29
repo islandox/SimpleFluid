@@ -7,12 +7,12 @@
 #include <type_traits>
 
 #include "FVM/Operators.hh"
-#include "transport_providers/TestMeshes.hh"
 #include "fields/FieldStored.hh"
 #include "geometry/MeshHandle.hh"
 #include "geometry/mesh/PartitionedMeshBase.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
 #include "parallel/MeshPartitioner.hh"
+#include "transport_providers/TestMeshes.hh"
 #include "utils/testing_environment.hh"
 
 #include <Teuchos_Array.hpp>
@@ -37,8 +37,7 @@ using LO = Pack::local_ordinal_type;
 using Plan = FVM::detail::StoredTransportSymbolicPlan<Pack>;
 using Row = FVM::detail::StoredTransportMatrixRow<Pack>;
 
-testing::Environment* const environment =
-    testing::AddGlobalTestEnvironment(new utils_test::KokkosEnvironment);
+testing::Environment* const environment = testing::AddGlobalTestEnvironment(new utils_test::KokkosEnvironment);
 
 SP<const Handle> make_mesh()
 {
@@ -47,8 +46,7 @@ SP<const Handle> make_mesh()
     auto native = test::make_unstructured_hex_line(8, 0.125);
     auto comm = Tpetra::getDefaultComm();
     auto partition = MeshPartitioner<Pack>::partition(*native, comm);
-    return std::make_shared<Handle>(
-        std::make_shared<Partitioned>(native, std::move(partition.indexer), comm));
+    return std::make_shared<Handle>(std::make_shared<Partitioned>(native, std::move(partition.indexer), comm));
 }
 
 void expect_same_system(const TransportSystem<Pack>& actual, const TransportSystem<Pack>& expected)
@@ -135,7 +133,8 @@ TEST(StoredTransportReuseTest, FrozenGraphRefreshesNumericAndBoundaryInputs)
         };
         const auto fresh = assemble(Teuchos::null, nullptr);
         const auto reused = assemble(matrix, &plan, rhs);
-        if (!rhs.is_null()) EXPECT_EQ(rhs.get(), reused.rhs.get());
+        if (!rhs.is_null())
+            EXPECT_EQ(rhs.get(), reused.rhs.get());
         EXPECT_TRUE(reused.matrix->isStaticGraph());
         if (!matrix.is_null())
         {
@@ -148,7 +147,8 @@ TEST(StoredTransportReuseTest, FrozenGraphRefreshesNumericAndBoundaryInputs)
         {
             const auto foreign_mesh = make_mesh();
             auto foreign_rhs = Teuchos::rcp(new Pack::vector_type(foreign_mesh->owned_cell_map()));
-            if (mesh->owned_cell_map()->getComm()->getRank() != 0) foreign_rhs = rhs;
+            if (mesh->owned_cell_map()->getComm()->getRank() != 0)
+                foreign_rhs = rhs;
             EXPECT_THROW(assemble(matrix, &plan, foreign_rhs), std::invalid_argument);
             expect_same_system(reused, fresh);
         }
@@ -200,7 +200,8 @@ TEST(StoredTransportReuseTest, SymbolicPlanValidatesChangedGraphsEpochsAndRankCa
     Plan plan;
     auto matrix = FVM::detail::finish_stored_transport_matrix<Pack>(epoch_mesh, Teuchos::null, 2, rows, &plan);
     ASSERT_TRUE(matrix->isStaticGraph());
-    EXPECT_TRUE(FVM::detail::prepare_stored_transport_matrix<Pack>(epoch_mesh, matrix, 2, rows, &plan).symbolic_reuse);
+    EXPECT_TRUE(FVM::detail::prepare_stored_transport_matrix<Pack>(epoch_mesh, matrix, 2, rows, &plan)
+            .symbolic_values.has_value());
     Pack::vector_type ones(mesh->owned_cell_map()), applied(mesh->owned_cell_map());
     ones.putScalar(1.0);
     matrix->apply(ones, applied);
@@ -245,10 +246,50 @@ TEST(StoredTransportReuseTest, SymbolicPlanValidatesChangedGraphsEpochsAndRankCa
         std::invalid_argument);
     if (mesh->owned_cell_map()->getComm()->getSize() > 1)
     {
-        EXPECT_THROW(FVM::detail::finish_stored_transport_matrix<Pack>(
-                         epoch_mesh, matrix, 2, rows, rank == 0 ? nullptr : &plan),
+        EXPECT_THROW(
+            FVM::detail::finish_stored_transport_matrix<Pack>(epoch_mesh, matrix, 2, rows, rank == 0 ? nullptr : &plan),
             std::invalid_argument);
     }
+}
+
+TEST(StoredTransportReuseTest, FailedPlanUpdateRejectsEveryRankAndKeepsThePreviousMatrix)
+{
+    using Probe = test::transport_providers::FailingPlanPack;
+    const auto mesh = make_mesh();
+    test::transport_providers::EpochMesh grid{*mesh};
+    std::vector<FVM::detail::StoredTransportMatrixRow<Probe>> rows(mesh->num_owned_cells());
+    for (size_t c = 0; c < rows.size(); ++c)
+        rows[c] = {{static_cast<LO>(c)}, {2.}};
+    FVM::detail::StoredTransportSymbolicPlan<Probe> plan;
+    const auto assemble = [&]
+    { return FVM::detail::finish_stored_transport_matrix<Probe>(grid, Teuchos::null, 1, rows, &plan); };
+    const auto previous = assemble();
+    const bool inject = mesh->owned_cell_map()->getComm()->getRank() == 0;
+    Probe::matrix_type::reject_record = inject;
+    EXPECT_THROW((void) assemble(), std::exception);
+    EXPECT_THROW(
+        (void) FVM::detail::finish_stored_transport_matrix<Probe>(grid, previous, 1, rows, &plan), std::exception);
+    Probe::matrix_type::reject_record = false;
+    EXPECT_TRUE(plan.owns(previous));
+
+    for (auto& row : rows)
+        row.values.front() = 3.;
+    Probe::matrix_type::reject_refresh = inject;
+    EXPECT_THROW(
+        (void) FVM::detail::finish_stored_transport_matrix<Probe>(grid, previous, 1, rows, &plan), std::exception);
+    Probe::matrix_type::reject_refresh = false;
+    EXPECT_TRUE(plan.owns(previous));
+    Probe::vector_type ones(mesh->owned_cell_map()), result(mesh->owned_cell_map());
+    ones.putScalar(1.);
+    previous->apply(ones, result);
+    for (size_t c = 0; c < rows.size(); ++c)
+        EXPECT_EQ(result.getData()[c], 2.);
+
+    const auto updated = FVM::detail::finish_stored_transport_matrix<Probe>(grid, previous, 1, rows, &plan);
+    EXPECT_EQ(updated.get(), previous.get());
+    updated->apply(ones, result);
+    for (size_t c = 0; c < rows.size(); ++c)
+        EXPECT_EQ(result.getData()[c], 3.);
 }
 
 TEST(StoredTransportReuseTest, MomentumScratchRecomputesGradientsAndRejectsForeignStorage)
@@ -263,9 +304,7 @@ TEST(StoredTransportReuseTest, MomentumScratchRecomputesGradientsAndRejectsForei
     for (int generation = 0; generation < 3; ++generation)
     {
         const auto velocity_at = [&](const Handle::Vec3& x)
-        {
-            return Handle::Vec3{generation + 2.0 * x.x + x.y, 0.5 * x.x - generation * x.y, x.z + x.x};
-        };
+        { return Handle::Vec3{generation + 2.0 * x.x + x.y, 0.5 * x.x - generation * x.y, x.z + x.x}; };
         for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
         {
             const auto cell = static_cast<LO>(owned);

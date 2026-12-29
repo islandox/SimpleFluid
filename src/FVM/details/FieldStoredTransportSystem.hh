@@ -89,9 +89,11 @@ SIMPLEFLUID_LOCAL VectorTransportSystem<Pack> assemble_stored_momentum(MomentumT
 
 template<TpetraTypePack Pack> struct StoredPreparedTransportMatrix
 {
+    using host_values_type = typename Pack::matrix_type::local_matrix_host_type::values_type;
     Teuchos::RCP<typename Pack::matrix_type> matrix;
     bool reused = false;
-    bool symbolic_reuse = false;
+    // Held only between collective agreement on a slot match and the local refill.
+    std::optional<host_values_type> symbolic_values = std::nullopt;
 };
 
 template<TpetraTypePack Pack> using StoredTransportMatrixRow = TransportMatrixRow<Pack>;
@@ -129,7 +131,8 @@ private:
     SIMPLEFLUID_LOCAL void record(
         const MeshType& mesh, Teuchos::RCP<matrix_type> matrix, const std::vector<row_type>& rows);
 
-    SIMPLEFLUID_LOCAL void refresh_values(const std::vector<row_type>& rows) const;
+    SIMPLEFLUID_LOCAL void refresh_values(const std::vector<row_type>& rows,
+        const typename StoredPreparedTransportMatrix<Pack>::host_values_type& values) const noexcept;
 
     Teuchos::RCP<matrix_type> d_matrix;
     Teuchos::RCP<const typename matrix_type::crs_graph_type> d_graph;
@@ -232,8 +235,7 @@ SIMPLEFLUID_LOCAL void add_stored_explicit_non_orthogonal_correction(
     const TransportAssemblyGeometry<MeshType>& assembly_geometry);
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType, class Stencils, class BoundaryLocations,
-    class BoundaryDiffusion,
-    class BoundaryCoefficient>
+    class BoundaryDiffusion, class BoundaryCoefficient>
 SIMPLEFLUID_LOCAL void add_stored_variable_explicit_non_orthogonal_correction(
     const VectorCellFieldStored<Pack, MeshType>& correction_field,
     const ScalarCellFieldStored<Pack, MeshType>& dynamic_viscosity, typename Pack::multi_vector_type& rhs,
@@ -243,8 +245,7 @@ SIMPLEFLUID_LOCAL void add_stored_variable_explicit_non_orthogonal_correction(
     const TransportAssemblyGeometry<MeshType>& assembly_geometry);
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType, class Stencils, class BoundaryLocations,
-    class BoundaryDiffusion,
-    class BoundaryCoefficient>
+    class BoundaryDiffusion, class BoundaryCoefficient>
 SIMPLEFLUID_LOCAL void add_stored_deviatoric_transpose_gradient_stress(
     const VectorCellFieldStored<Pack, MeshType>& old_velocity,
     const ScalarCellFieldStored<Pack, MeshType>& dynamic_viscosity, typename Pack::scalar_type reference_density,
