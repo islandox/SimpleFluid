@@ -984,7 +984,7 @@ TEST(LowMachPressureContractsTest, VentedCapKeepsAmbientGaugeAndReturnsIncompati
         const auto comm = f.grid->owned_cell_map()->getComm();
         if (comm->getSize() > 1)
         {
-            // Exercise both the single-column solve and the three-column reactive cap.
+            // Exercise both the single-column solve and the reactive cap.
             for (const bool change_width : {true, false})
             {
                 SCOPED_TRACE(change_width);
@@ -1002,6 +1002,9 @@ TEST(LowMachPressureContractsTest, VentedCapKeepsAmbientGaugeAndReturnsIncompati
             }
         }
         const auto projected = project();
+        // For this one-cell cap the pressure datum directly fixes the upper row.
+        if (susceptibility > 0.)
+            EXPECT_EQ(projected.linear.column_statistics.size(), 2u);
         EXPECT_TRUE(projected.linear.converged);
         EXPECT_DOUBLE_EQ(projected.thermodynamic_pressure_increment, 0.);
         EXPECT_NEAR(projected.global_compatibility_residual, volume_defect + 2. * susceptibility, 2e-12);
@@ -1105,6 +1108,8 @@ TEST(LowMachPressureContractsTest, VentedCapConstrainsTheAreaWeightedDatumAcross
         {rho, dt, target, predictor, Pressure::CellPressureGradient::HomogeneousNeumann, Pressure::VentedCap{cap}},
         Pressure::AnchoredMaterialALE{{chi, theta, material, predictor}, ale}, {corrected, pressure, velocity}, linear,
         1e-12);
+    // With two cap cells the area constraint still needs the gauge response.
+    EXPECT_EQ(result.linear.column_statistics.size(), 3u);
     EXPECT_TRUE(result.linear.converged);
     EXPECT_DOUBLE_EQ(result.thermodynamic_pressure_increment, 0.);
     EXPECT_NEAR(result.vented_volume_rate_defect, defect, 2e-12);

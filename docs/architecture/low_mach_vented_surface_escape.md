@@ -350,7 +350,15 @@ $$
 Hq+c f=w,\qquad c^T q=0.
 $$
 
-An additional grounded right-hand side $c$ uses the same border as $w$.
+When only the gauge cell carries cap area, the datum gives zero pressure
+increment in that cell. The grounded gauge response has zero multiplier
+and the cap right-hand side vanishes off the gauge row. In this case only
+the target and volume columns are needed. The original gauge row still
+determines the volume defect and the cap fraction. All ranks agree on
+the support of the cap weights, including ranks without owned cells.
+
+For a cap spanning several cells, an additional grounded right-hand
+side $c$ uses the same border as $w$.
 Test the change in this equation at the final pressure tangent. If it
 exceeds the linear tolerance on the volume weights, refresh the
 sensitivity only when proposing a height move. This extra cap solve
