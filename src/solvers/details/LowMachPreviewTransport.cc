@@ -63,7 +63,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::transport_material(Co
     {
         d->transport_unbound_carriers(accepted, trial, current.phase_flux, dt, current.iteration, result,
             current.species_slots, current.local_caloric_transport, current.local_energy_transport, ale,
-            history.refine_fourier_transport);
+            history.refine_fourier_transport, snapshot.carrier_densities);
     }
     for (size_t a = 0; a < np; ++a)
     {

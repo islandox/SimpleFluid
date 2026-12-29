@@ -14,6 +14,7 @@
 #include "solvers/details/LowMachTurbulence.hh"
 #include "solvers/details/LowMachVentedSurface.hh"
 #include "solvers/details/LowMachVesselThermal.hh"
+#include "utils/details/FloatingPointMode.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <cfenv>
@@ -339,12 +340,26 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_calo
             last_trial_volumes.resize(d->turbulence ? nc : 0);
             last_trial_molecular_mu.resize(d->turbulence ? nc : 0, 0.0);
             last_eqmom_source_energy.resize(sectional_thermal ? nc : 0);
+            if (use_multi_rhs_transport)
+            {
+                // A different target height changes the new volumes only.
+                // Recheck the actual denominators before borrowing any halo.
+                const auto volumes = ale ? ale->old_cell_volumes() : std::span<const double>{};
+                const auto layout = mesh.topology().layout_generation();
+                if (snapshot.carrier_layout != layout || !std::ranges::equal(snapshot.carrier_control_volumes, volumes))
+                {
+                    snapshot.carrier_densities.clear();
+                    snapshot.carrier_control_volumes.assign(volumes.begin(), volumes.end());
+                    snapshot.carrier_layout = layout;
+                }
+                snapshot.carrier_densities.resize(np);
+            }
             if (capillary || sectional_thermal)
                 new_caloric_scales.resize(nc);
 
             // Material volumes are EOS volumes of the original accepted inventory.
             // Only pressure recovery seeds are mutable during a height trial.
-            bool reusable = &snapshot != &local_snapshot && std::fegetround() == FE_TONEAREST;
+            bool reusable = &snapshot != &local_snapshot && SimpleFluid::detail::floating_point_mode() == FE_TONEAREST;
             if (reusable && snapshot.reusable_sample)
             {
                 if (capillary)
@@ -387,7 +402,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_calo
                         snapshot.volumes[c][a] = mass / point.density;
                     }
                     // A supplied property law can change the rounding mode.
-                    reusable = reusable && std::fegetround() == FE_TONEAREST;
+                    reusable = reusable && SimpleFluid::detail::floating_point_mode() == FE_TONEAREST;
                 }
             }
             if (reusable && capillary)

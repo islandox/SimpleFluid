@@ -67,6 +67,15 @@ group width on any rank discards the cached storage collectively. Each
 assembly refreshes all coefficients, old inventories and right-hand sides
 and invalidates the previous numeric preconditioner.
 
+Grouped transport reuses the accepted caloric density $m T c_v / V^n$
+and its synchronized overlap for the lifetime of the preview. This
+requires unchanged old control volumes, layout and maps, as well as
+round-to-nearest on entry and after each EOS call. SSE execution also
+requires round-to-nearest with gradual underflow and denormal inputs
+preserved. A miss on any rank rebuilds the field collectively. Each
+corrector still selects donors from its current face rates and uses
+its new transported energy.
+
 | Phase | Implementation and ownership |
 |---|---|
 | Transport | [Material transport](../../src/solvers/details/LowMachPreviewTransport.cc) constructs slip fluxes, transports phase inventories and captures the pre-source receipts. [Carrier transport](../../src/solvers/details/LowMachCarrierTransport.cc) owns grouping, solves and inventory recovery. |

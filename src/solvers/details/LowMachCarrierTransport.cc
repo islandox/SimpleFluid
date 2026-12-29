@@ -13,10 +13,12 @@
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachQbmmTransport.hh"
 #include "solvers/details/LowMachTransportConsistency.hh"
+#include "utils/details/FloatingPointMode.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -280,6 +282,7 @@ struct LowMachMixtureSolver::Implementation::UnboundCarrierTransport
     double& local_energy_transport;
     const FVM::ALEControlVolumeState* ale;
     bool refine_fourier_transport;
+    std::span<std::optional<ScalarField>> carrier_densities;
 
     const std::size_t nc = accepted_state.cells.size();
     const std::size_t np = solver.eos.size();
@@ -563,40 +566,66 @@ void LowMachMixtureSolver::Implementation::UnboundCarrierTransport::accumulate_e
     const GroupColumns& columns, std::size_t column_index)
 {
     const auto& mesh = *solver.mesh;
-    ScalarField caloric_carrier_density(solver.mesh, "caloric_transport_characteristic", false);
-    collective_detail::collective_local_validation(mesh, "Low-Mach caloric transport scales",
-        [&]
-        {
-            for (std::size_t c = 0; c < nc; ++c)
-            {
-                const LO cell = static_cast<LO>(c);
-                const auto& old_phase = accepted_state.cells[c].phases[columns.phase];
-                const double mass = phase_mass(old_phase);
-                double caloric = 0;
-                if (mass > 0)
-                {
-                    caloric = mass * old_phase.temperature *
-                              old_phase.thermodynamics
-                                  ->evaluate(old_phase.temperature, old_phase.absolute_pressure, fractions(old_phase))
-                                  .internal_energy_temperature;
-                }
-                caloric_carrier_density.set_owned_value(
-                    cell, caloric / (ale ? ale->old_cell_volumes()[c] : mesh.cell_volume(cell)));
-            }
-        });
-    caloric_carrier_density.sync_ghosts();
-    const auto energy_overlap = solver.transport_workspaces[columns.group_index].conc_overlap->getData(column_index);
-    for (std::size_t f = 0; f < mesh.num_owned_faces(); ++f)
+    auto& cached = carrier_densities[columns.phase];
+    // Field construction and halo import are collective. Invalidate on
+    // every owner if one of them cannot reuse its accepted density.
+    bool stable = SimpleFluid::detail::floating_point_mode() == FE_TONEAREST;
+    const int local = stable && cached && cached->mesh_ptr().get() == &mesh &&
+                      cached->owned_data().getMap().get() == mesh.owned_cell_map().get() &&
+                      cached->overlap_data().getMap().get() == mesh.overlap_cell_map().get();
+    int reuse = 0;
+    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MIN, 1, &local, &reuse);
+    if (!reuse)
     {
-        const LO face = static_cast<LO>(f);
-        if (mesh.is_boundary_face(face))
-            continue;
-        const double phi = phase_fluxes[columns.phase]->local_value(face);
-        const LO owner = mesh.owner_cell(face);
-        const LO donor = phi >= 0 ? owner : mesh.opposite_or_periodic_neighbor_cell(face, owner);
-        local_energy_transport += dt * std::abs(phi * energy_overlap[donor]);
-        local_caloric_transport += dt * std::abs(phi * caloric_carrier_density.local_value(donor));
+        try
+        {
+            cached.emplace(solver.mesh, "caloric_transport_characteristic", false);
+            collective_detail::collective_local_validation(mesh, "Low-Mach caloric transport scales",
+                [&]
+                {
+                    const auto values = cached->owned_write_view();
+                    for (std::size_t c = 0; c < nc; ++c)
+                    {
+                        const auto& phase = accepted_state.cells[c].phases[columns.phase];
+                        // Keep the ledger's m * T * cv order. The equilibrium
+                        // caloric scale rounds the heat capacity first.
+                        double caloric = 0.;
+                        if (const double mass = phase_mass(phase); mass > 0.)
+                            caloric = mass * phase.temperature *
+                                      phase.thermodynamics
+                                          ->evaluate(phase.temperature, phase.absolute_pressure, fractions(phase))
+                                          .internal_energy_temperature;
+                        stable = stable && SimpleFluid::detail::floating_point_mode() == FE_TONEAREST;
+                        values(c, 0) =
+                            caloric / (ale ? ale->old_cell_volumes()[c] : mesh.cell_volume(static_cast<LO>(c)));
+                    }
+                });
+            cached->sync_ghosts();
+        }
+        catch (...)
+        {
+            cached.reset();
+            throw;
+        }
     }
+    {
+        const auto caloric = cached->local_read_view();
+        const auto energy_overlap =
+            solver.transport_workspaces[columns.group_index].conc_overlap->getData(column_index);
+        for (std::size_t f = 0; f < mesh.num_owned_faces(); ++f)
+        {
+            const LO face = static_cast<LO>(f);
+            if (mesh.is_boundary_face(face))
+                continue;
+            const double phi = phase_fluxes[columns.phase]->local_value(face);
+            const LO owner = mesh.owner_cell(face);
+            const LO donor = phi >= 0 ? owner : mesh.opposite_or_periodic_neighbor_cell(face, owner);
+            local_energy_transport += dt * std::abs(phi * energy_overlap[donor]);
+            local_caloric_transport += dt * std::abs(phi * caloric(donor, 0));
+        }
+    }
+    if (!stable)
+        cached.reset();
 }
 
 void LowMachMixtureSolver::Implementation::UnboundCarrierTransport::recover_group(const GroupColumns& columns,
@@ -694,10 +723,11 @@ void LowMachMixtureSolver::Implementation::UnboundCarrierTransport::transport_gr
 void LowMachMixtureSolver::Implementation::transport_unbound_carriers(const State& accepted_state, State& trial_state,
     const std::vector<std::unique_ptr<FaceField>>& phase_fluxes, double dt, int corrector_iteration,
     Diagnostics& statistics, std::vector<CarrierSpeciesSlot>& species_slots, double& local_caloric_transport,
-    double& local_energy_transport, const FVM::ALEControlVolumeState* ale, bool refine_fourier_transport)
+    double& local_energy_transport, const FVM::ALEControlVolumeState* ale, bool refine_fourier_transport,
+    std::span<std::optional<ScalarField>> carrier_densities)
 {
     UnboundCarrierTransport{*this, accepted_state, trial_state, phase_fluxes, dt, statistics, species_slots,
-        local_caloric_transport, local_energy_transport, ale, refine_fourier_transport}
+        local_caloric_transport, local_energy_transport, ale, refine_fourier_transport, carrier_densities}
         .run(corrector_iteration);
 }
 } // namespace SimpleFluid::Reacting

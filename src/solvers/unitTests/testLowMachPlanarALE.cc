@@ -10,6 +10,7 @@
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <exception>
 #include <gtest/gtest.h>
 #include <limits>
@@ -18,6 +19,9 @@
 #include <span>
 #include <utility>
 #include <variant>
+#if defined(__SSE__)
+#include <xmmintrin.h>
+#endif
 
 namespace
 {
@@ -33,7 +37,7 @@ struct Fixture
     std::shared_ptr<const R::SpeciesCatalog> catalog;
     std::shared_ptr<int> eos_calls = std::make_shared<int>(0), source_calls = std::make_shared<int>(0);
     std::shared_ptr<Flow> flow;
-    explicit Fixture(bool semi, SP<Flow::Mesh::MultiRegion> composite = {})
+    explicit Fixture(bool semi, SP<Flow::Mesh::MultiRegion> composite = {}, bool binary_limits = false)
     {
         Flow::Mesh::DistributionOptions distribution;
         distribution.allow_empty_partitions = true;
@@ -75,6 +79,13 @@ struct Fixture
         options.phase_roles = {{Flow::PhaseRole::BulkLiquid, "solution"}, {Flow::PhaseRole::DispersedGas, "micro"}};
         options.linear.preconditioner = LinearPreconditioner::None;
         options.linear.tolerance = 1e-12;
+        if (binary_limits)
+        {
+            // Keep the pressure residual floor identical under the
+            // empty owner's directed rounding.
+            options.linear.tolerance = 0x1p-40;
+            options.continuity_tolerance = 0x1p-34;
+        }
         flow = std::make_shared<Flow>(mesh, std::vector{liquid, gas}, options);
         Flow::State state;
         state.thermodynamic_pressure = 100000;
@@ -255,6 +266,59 @@ double zero_motion_pressure_roundoff(const Fixture& fixture, const Flow::State& 
     return (std::abs(global[0]) + 32 * epsilon * global[1]) / global[2] +
            4 * epsilon * std::abs(accepted.thermodynamic_pressure);
 }
+TEST(LowMachPlanarALETest, GroupedCaloricDonorsRefreshTogetherWhenAnEmptyOwnerCannotReuse)
+{
+    struct RestoreRounding
+    {
+        int original = std::fegetround();
+#if defined(__SSE__)
+        unsigned control = _mm_getcsr();
+#endif
+        ~RestoreRounding()
+        {
+            (void) std::fesetround(original);
+#if defined(__SSE__)
+            _mm_setcsr(control);
+#endif
+        }
+    } restore;
+    EXPECT_EQ(std::fesetround(FE_TONEAREST), 0);
+#if defined(__SSE__)
+    _mm_setcsr(_mm_getcsr() & ~0x8040u);
+#endif
+    Fixture fixture(false, {}, true);
+    const auto n = fixture.mesh->num_owned_cells();
+    const bool has_empty_owner = fixture.sum(n == 0 ? 1. : 0.) > 0.;
+    const int start = *fixture.eos_calls;
+    const auto first = fixture.flow->preview_with_sources(0x1p-10, fixture.provider());
+    const int calls = *fixture.eos_calls - start;
+    const auto iterations = first.diagnostics().correctors;
+    EXPECT_GE(iterations, 2);
+    // Only empty ranks change mode. The physical rows are identical,
+    // but accepted caloric imports must remain collective.
+    const auto verify_refresh = [&]
+    {
+        const int before = *fixture.eos_calls;
+        const auto again = fixture.flow->preview_with_sources(0x1p-10, fixture.provider());
+        EXPECT_EQ(again.diagnostics().correctors, iterations);
+        expect_same(again.state(), first.state());
+        // Two occupied, unbound phases per owned cell and one sample per
+        // additional corrector when the synchronized scale cannot be reused.
+        const int extra = *fixture.eos_calls - before - calls;
+        EXPECT_EQ(extra, has_empty_owner ? 2 * static_cast<int>(n) * (iterations - 1) : 0);
+    };
+    if (!n)
+        EXPECT_EQ(std::fesetround(FE_UPWARD), 0);
+    verify_refresh();
+    EXPECT_EQ(std::fesetround(FE_TONEAREST), 0);
+#if defined(__SSE__)
+    if (!n)
+        _mm_setcsr(_mm_getcsr() | _MM_FLUSH_ZERO_ON);
+    EXPECT_EQ(std::fegetround(), FE_TONEAREST);
+    verify_refresh();
+#endif
+}
+
 TEST(LowMachPlanarALETest, ZeroMotionMatchesFixedAndFailedGeometryPreviewPreservesEarlierFixedTrial)
 {
     for (bool semi : {false, true})

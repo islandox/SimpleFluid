@@ -282,6 +282,6 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
         const std::vector<std::unique_ptr<low_mach_detail::FaceField>>& phase_fluxes, double dt,
         int corrector_iteration, Diagnostics& statistics, std::vector<CarrierSpeciesSlot>& species_slots,
         double& local_caloric_transport, double& local_energy_transport, const FVM::ALEControlVolumeState* ale,
-        bool refine_fourier_transport);
+        bool refine_fourier_transport, std::span<std::optional<low_mach_detail::ScalarField>> carrier_densities);
 };
 } // namespace SimpleFluid::Reacting

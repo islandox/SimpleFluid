@@ -189,6 +189,9 @@ struct SIMPLEFLUID_SOLVERS_LOCAL AcceptedSnapshot
     Flow::State state;
     std::optional<std::uint64_t> generation; ///< An empty owner also has an initialized snapshot.
     std::vector<std::vector<double>> volumes, caloric_scales;
+    std::vector<std::optional<ScalarField>> carrier_densities;
+    std::vector<double> carrier_control_volumes;
+    std::uint64_t carrier_layout = 0;
     std::vector<std::vector<std::array<QbmmCapillaryBranchOptions, 2>>> capillary_seeds;
     bool reusable_sample = false;
 };

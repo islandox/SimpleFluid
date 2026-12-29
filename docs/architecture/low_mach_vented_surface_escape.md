@@ -470,8 +470,10 @@ The old density and velocity, species, moments, internal energy and work
 volumes come from the original accepted state. During one height search
 the controller can reuse the accepted material volumes and caloric scales
 from its first EOS sample. Reuse requires round-to-nearest throughout the
-observed phase samples and on entry to the next frame. Each frame gets
-its own copy of the accepted pressure seeds for capillary recovery.
+observed phase samples and on entry to the next frame. On SSE systems
+the solver also checks the lane rounding mode and disables reuse when
+inputs or results flush to zero. Each frame gets its own copy of the
+accepted pressure seeds for capillary recovery.
 Only the working fields and the thermodynamic guess are seeded. The final
 recovered temperature carries its own Kelvin resolution. With turbulence enabled, a coupled move
 also seeds the [lagged cell conductivity](low_mach_turbulence.md#common-temperature-eddy-thermal-conductivity-and-interior-fourier-path).
