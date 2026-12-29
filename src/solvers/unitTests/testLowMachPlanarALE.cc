@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cfenv>
+#include <cmath>
 #include <exception>
 #include <gtest/gtest.h>
 #include <limits>
@@ -317,6 +318,42 @@ TEST(LowMachPlanarALETest, GroupedCaloricDonorsRefreshTogetherWhenAnEmptyOwnerCa
     EXPECT_EQ(std::fegetround(), FE_TONEAREST);
     verify_refresh();
 #endif
+}
+
+TEST(LowMachPlanarALETest, InvalidOrDivergentMovingControlsRejectBeforeMutationAndRetainTheFixedTrial)
+{
+    Fixture fixture(false);
+    const auto comm = fixture.mesh->owned_cell_map()->getComm();
+    auto& flow = *fixture.flow;
+    Flow::PlanarMotion motion(fixture.mesh);
+    const auto retained = flow.preview(.001);
+    const auto volumes = fixture.volumes();
+    const auto epoch = fixture.mesh->geometry_epoch();
+    EXPECT_THROW((void) flow.preview_ale_with_sources(-.001, motion, 1., fixture.provider()), std::exception);
+    if (comm->getSize() > 1)
+    {
+        const bool last = comm->getRank() == comm->getSize() - 1;
+        const auto changed = [&](double value) { return last ? std::nextafter(value, 2.) : value; };
+        EXPECT_THROW(
+            (void) flow.preview_ale_with_sources(changed(.001), motion, 1., fixture.provider()), std::invalid_argument);
+        EXPECT_THROW(
+            (void) flow.preview_ale_with_sources(.001, motion, changed(1.), fixture.provider()), std::invalid_argument);
+        const auto make = [&](std::optional<Flow::Vector> acceleration)
+        {
+            const auto provider = fixture.provider();
+            return std::make_shared<const Flow::SourceStageProvider>(Flow::SourceStageProvider{provider->identity,
+                provider->revision, provider->schema_fingerprint, provider->evaluate, 0., 0, acceleration});
+        };
+        const auto optional = make(last ? std::optional(Flow::Vector{}) : std::nullopt);
+        EXPECT_THROW((void) flow.preview_ale_with_sources(.001, motion, 1., optional), std::invalid_argument);
+        const auto axial = make(Flow::Vector{0., 0., changed(-1.)});
+        EXPECT_THROW((void) flow.preview_ale_with_sources(.001, motion, 1., axial), std::invalid_argument);
+    }
+    EXPECT_EQ(fixture.volumes(), volumes);
+    EXPECT_EQ(fixture.mesh->geometry_epoch(), epoch);
+    EXPECT_FALSE(motion.has_active_trial());
+    EXPECT_EQ(*fixture.source_calls, 0);
+    EXPECT_NO_THROW(flow.commit(retained));
 }
 
 TEST(LowMachPlanarALETest, ZeroMotionMatchesFixedAndFailedGeometryPreviewPreservesEarlierFixedTrial)

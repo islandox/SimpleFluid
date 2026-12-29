@@ -104,10 +104,14 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::run() -> std::optiona
 void LowMachMixtureSolver::Implementation::LowMachPreview::validate_inputs()
 {
     solver.require_controller(controller);
-    collective_detail::require_uniform_value(mesh, dt, "Low-Mach mixture timestep");
-    collective_detail::require_uniform_value(mesh, int(ale != nullptr), "Low-Mach ALE transport selection");
-    if (has_qbmm)
-        collective_detail::require_uniform_value(mesh, int(coherent_qbmm), "Native QBMM source authority");
+    const std::array controls{dt, double(ale != nullptr), double(has_qbmm && coherent_qbmm)};
+    if (!collective_detail::uniform_controls(*mesh.owned_cell_map()->getComm(), controls))
+    {
+        collective_detail::require_uniform_value(mesh, dt, "Low-Mach mixture timestep");
+        collective_detail::require_uniform_value(mesh, int(ale != nullptr), "Low-Mach ALE transport selection");
+        if (has_qbmm)
+            collective_detail::require_uniform_value(mesh, int(coherent_qbmm), "Native QBMM source authority");
+    }
     if (ale)
         ale->validate(mesh, dt);
     else

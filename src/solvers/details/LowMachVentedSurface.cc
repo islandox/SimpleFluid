@@ -5,6 +5,7 @@
 
 #include "FVM/FieldViewAccess.hh"
 #include "equations/CollectiveValidation.hh"
+#include "equations/details/LinearSolverOptionAgreement.hh"
 #include "solvers/details/LowMachEqmomNativeThermal.hh"
 #include "solvers/details/LowMachEqmomState.hh"
 #include "utils/CompensatedSum.hh"
@@ -12,6 +13,7 @@
 #include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -117,9 +119,14 @@ bool HeightSeed::prepare(
 void validate_boundary(const Mesh& mesh, const Flow::Options& options, const Boundary& boundary, size_t axis,
     std::optional<Flow::Vector> acceleration)
 {
-    require_uniform_value(mesh, int(boundary.escape_eqmom), "Vented sectional escape selection");
-    require_uniform_value(mesh, static_cast<unsigned>(boundary.escape_policy), "Vented sectional outlet policy");
-    require_uniform_value(mesh, boundary.ambient_pressure, "Vented ambient pressure");
+    const std::array controls{
+        double(boundary.escape_eqmom), static_cast<double>(boundary.escape_policy), boundary.ambient_pressure};
+    if (!collective_detail::uniform_controls(*mesh.owned_cell_map()->getComm(), controls))
+    {
+        require_uniform_value(mesh, int(boundary.escape_eqmom), "Vented sectional escape selection");
+        require_uniform_value(mesh, static_cast<unsigned>(boundary.escape_policy), "Vented sectional outlet policy");
+        require_uniform_value(mesh, boundary.ambient_pressure, "Vented ambient pressure");
+    }
     collective_local_validation(mesh, "Native vented surface boundary",
         [&]
         {
@@ -143,8 +150,8 @@ void validate_boundary(const Mesh& mesh, const Flow::Options& options, const Bou
                     if (!mesh.is_geometry_exterior_face(face))
                         continue;
                     const auto area = mesh.face_area_vector(face);
-                    require(boundary.cap(face) == (area.z > 0.),
-                        "Composite vent requires the complete outward upper cap.");
+                    require(
+                        boundary.cap(face) == (area.z > 0.), "Composite vent requires the complete outward upper cap.");
                     if (area.z == 0.)
                         continue;
                     const double plane = area.z > 0. ? edges.back() : edges.front();

@@ -3,6 +3,7 @@
  */
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
+#include "equations/details/LinearSolverOptionAgreement.hh"
 #include "geometry/GeometryEpoch.hh"
 #include "parallel/CollectiveAgreement.hh"
 #include "solvers/details/LowMachEqmomNative.hh"
@@ -175,12 +176,20 @@ std::optional<LowMachMixtureSolver::Trial> LowMachMixtureSolver::preview_planar_
                             "Impermeable wall requires zero normal phase slip.");
             }
         });
-    collective_detail::require_uniform_value(mesh, dt, "Prescribed planar timestep");
-    collective_detail::require_uniform_value(mesh, target_surface, "Prescribed planar target");
-    collective_detail::require_uniform_value(mesh, int(force.has_value()), "Prescribed planar acceleration presence");
-    if (force)
-        for (size_t axis = 0; axis < 3; ++axis)
-            collective_detail::require_uniform_value(mesh, force->component(axis), "Prescribed planar acceleration");
+    const auto acceleration = force.value_or(Vector{});
+    const std::array controls{
+        dt, target_surface, double(force.has_value()), acceleration.x, acceleration.y, acceleration.z};
+    if (!collective_detail::uniform_controls(*mesh.owned_cell_map()->getComm(), controls))
+    {
+        collective_detail::require_uniform_value(mesh, dt, "Prescribed planar timestep");
+        collective_detail::require_uniform_value(mesh, target_surface, "Prescribed planar target");
+        collective_detail::require_uniform_value(
+            mesh, int(force.has_value()), "Prescribed planar acceleration presence");
+        if (force)
+            for (size_t axis = 0; axis < 3; ++axis)
+                collective_detail::require_uniform_value(
+                    mesh, force->component(axis), "Prescribed planar acceleration");
+    }
     auto certificate = capture_accepted_geometry(motion);
     const bool sectional = !d->options.eqmom_families.empty();
     if (sectional)
