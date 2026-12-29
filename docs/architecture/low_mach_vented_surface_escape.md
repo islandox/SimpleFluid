@@ -467,9 +467,13 @@ projection consumes the seed, so the retry starts cold. Timed previews
 report the decision in `warm_started`.
 
 The old density and velocity, species, moments, internal energy and work
-volumes come from the original accepted state. Only the working fields and
-the thermodynamic guess are seeded. The final recovered temperature
-carries its own Kelvin resolution. With turbulence enabled, a coupled move
+volumes come from the original accepted state. During one height search
+the controller can reuse the accepted material volumes and caloric scales
+from its first EOS sample. Reuse requires round-to-nearest throughout the
+observed phase samples and on entry to the next frame. Each frame gets
+its own copy of the accepted pressure seeds for capillary recovery.
+Only the working fields and the thermodynamic guess are seeded. The final
+recovered temperature carries its own Kelvin resolution. With turbulence enabled, a coupled move
 also seeds the [lagged cell conductivity](low_mach_turbulence.md#common-temperature-eddy-thermal-conductivity-and-interior-fourier-path).
 The turbulence equations still advance from accepted fields and the face
 conductances use the new geometry. Source evaluation uses the newly

@@ -7,6 +7,7 @@
 #include "solvers/details/LowMachGasResponse.hh"
 #include "utils/CompensatedSum.hh"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <exception>
@@ -187,6 +188,9 @@ struct SIMPLEFLUID_SOLVERS_LOCAL AcceptedSnapshot
 {
     Flow::State state;
     std::optional<std::uint64_t> generation; ///< An empty owner also has an initialized snapshot.
+    std::vector<std::vector<double>> volumes, caloric_scales;
+    std::vector<std::vector<std::array<QbmmCapillaryBranchOptions, 2>>> capillary_seeds;
+    bool reusable_sample = false;
 };
 
 struct SIMPLEFLUID_SOLVERS_LOCAL HeightHistory;

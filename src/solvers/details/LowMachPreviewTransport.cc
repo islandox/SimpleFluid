@@ -55,7 +55,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::transport_material(Co
         transport_explicit_families(current);
     height_timing_detail::Timer eqmom_timer(&LowMachHeightTiming::eqmom_transport_seconds, has_eqmom);
     current.eqmom_faces = eqmom_native_detail::transport(d->options, d->eos, accepted, trial, d->trial_flux, dt, ale,
-        eqmom_old_faces, old_volumes, current.adv_volumes, result, current.local_energy_transport, vented);
+        eqmom_old_faces, snapshot.volumes, current.adv_volumes, result, current.local_energy_transport, vented);
 
     eqmom_timer.stop();
     prepare_phase_fluxes(current);
@@ -92,10 +92,10 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::transport_explicit_fa
     const auto corrector = static_cast<size_t>(current.iteration);
     auto transported =
         linear ? qbmm_linear_detail::transport(d->mesh, d->options, accepted, history.thermodynamic_guess, trial,
-                     d->trial_flux, old_volumes, dt, corrector,
+                     d->trial_flux, snapshot.volumes, dt, corrector,
                      forced_explicit_family ? TraceLimiter::AllIncident : TraceLimiter::Outgoing, explicit_geometry)
                : qbmm_kinetic_detail::transport(d->mesh, d->options, accepted, history.thermodynamic_guess, trial,
-                     d->trial_flux, old_volumes, dt, corrector, explicit_geometry);
+                     d->trial_flux, snapshot.volumes, dt, corrector, explicit_geometry);
     current.qbmm_face_flux = std::move(transported.owned_flux);
     current.explicit_faces = std::move(transported.integrated_faces);
     current.adv_volumes = std::move(transported.advected_material_volumes);
@@ -309,7 +309,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::accumulate_transport_
                 const double mass = phase_mass(old_phase);
                 double caloric = 0;
                 if (capillary)
-                    caloric = old_caloric_scales[c][a];
+                    caloric = snapshot.caloric_scales[c][a];
                 else if (mass > 0)
                     caloric = mass * old_phase.temperature *
                               old_phase.thermodynamics
@@ -398,8 +398,9 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_material_volu
             const auto volume_rates = material_volume_flux.local_read_view();
             for (size_t c = 0; c < nc; ++c)
             {
-                current.adv_volumes[c][a] = old_volumes[c][a] - dt * FVM::cell_flux_balance(mesh, material_volume_flux,
-                                                                         volume_rates, static_cast<LO>(c));
+                current.adv_volumes[c][a] =
+                    snapshot.volumes[c][a] -
+                    dt * FVM::cell_flux_balance(mesh, material_volume_flux, volume_rates, static_cast<LO>(c));
                 if (capillary_family)
                     check(std::isfinite(current.adv_volumes[c][a]) && current.adv_volumes[c][a] >= 0,
                         "Native capillary transport left an inadmissible work volume.");

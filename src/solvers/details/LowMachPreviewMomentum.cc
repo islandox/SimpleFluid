@@ -367,7 +367,8 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                 momentum.target[c] = (thermal[c].volume - advected_volume) / dt;
                 if (ale)
                 {
-                    const double old_material = std::accumulate(old_volumes[c].begin(), old_volumes[c].end(), 0.);
+                    const double old_material =
+                        std::accumulate(snapshot.volumes[c].begin(), snapshot.volumes[c].end(), 0.);
                     // Wadv = Wold - dt*div(J0) uses relative material flux. At
                     // the anchor, target - div(J0) is (Wfinal - Vnew)/dt.
                     const double storage = (old_material - volume) / dt;

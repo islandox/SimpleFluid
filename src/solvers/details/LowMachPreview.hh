@@ -178,8 +178,7 @@ private:
     std::vector<PressureConditionedThermalEvaluation> last_thermal_evaluations;
     std::vector<std::vector<double>> caloric_energy_target;
     std::optional<viscous_momentum_detail::WallMomentum> wall_momentum;
-    std::vector<std::vector<double>> old_volumes;
-    std::vector<std::vector<double>> old_caloric_scales, new_caloric_scales;
+    std::vector<std::vector<double>> new_caloric_scales;
     const bool sectional_thermal = has_eqmom;
     std::vector<std::vector<double>> last_eqmom_source_energy;
     std::vector<std::vector<qbmm_capillary_detail::PressureSeeds>> capillary_seeds;

@@ -16,6 +16,7 @@
 #include "solvers/details/LowMachVesselThermal.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <exception>
@@ -334,18 +335,28 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_calo
             turb_recipient.resize(d->turbulence ? nc : 0, 0);
             last_trial_volumes.resize(d->turbulence ? nc : 0);
             last_trial_molecular_mu.resize(d->turbulence ? nc : 0, 0.0);
-            old_volumes.resize(nc);
             last_eqmom_source_energy.resize(sectional_thermal ? nc : 0);
             if (capillary || sectional_thermal)
-            {
-                old_caloric_scales.assign(nc, std::vector<double>(np));
                 new_caloric_scales.resize(nc);
+
+            // Material volumes are EOS volumes of the original accepted inventory.
+            // Only pressure recovery seeds are mutable during a height trial.
+            bool reusable = &snapshot != &local_snapshot && std::fegetround() == FE_TONEAREST;
+            if (reusable && snapshot.reusable_sample)
+            {
+                if (capillary)
+                    capillary_seeds = snapshot.capillary_seeds;
+                return;
             }
+            snapshot.reusable_sample = false;
+            snapshot.volumes.resize(nc);
+            if (capillary || sectional_thermal)
+                snapshot.caloric_scales.assign(nc, std::vector<double>(np));
             if (capillary)
                 capillary_seeds.assign(nc, std::vector<qbmm_capillary_detail::PressureSeeds>(np));
             for (size_t c = 0; c < nc; ++c)
             {
-                old_volumes[c].resize(np);
+                snapshot.volumes[c].assign(np, 0.);
                 for (size_t a = 0; a < np; ++a)
                 {
                     const auto& phase = accepted.cells[c].phases[a];
@@ -353,8 +364,8 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_calo
                     {
                         const auto physical =
                             eqmom_native_detail::sample_accepted_phase(accepted.cells[c], d->options, a);
-                        old_volumes[c][a] = physical.volume;
-                        old_caloric_scales[c][a] = physical.caloric_scale;
+                        snapshot.volumes[c][a] = physical.volume;
+                        snapshot.caloric_scales[c][a] = physical.caloric_scale;
                     }
                     else if (capillary)
                     {
@@ -362,18 +373,23 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_calo
                             accepted.cells[c], d->options, a, phase.absolute_pressure, {});
                         const auto physical = qbmm_capillary_detail::sample_phase(
                             accepted.cells[c], d->options, a, phase.absolute_pressure, phase.temperature, prepared);
-                        old_volumes[c][a] = physical.volume;
-                        old_caloric_scales[c][a] = std::abs(phase.temperature * physical.energy_T);
+                        snapshot.volumes[c][a] = physical.volume;
+                        snapshot.caloric_scales[c][a] = std::abs(phase.temperature * physical.energy_T);
                         capillary_seeds[c][a] = physical.seeds;
                     }
                     else if (const double mass = phase_mass(phase); mass > 0)
                     {
                         const auto point = phase.thermodynamics->evaluate(
                             phase.temperature, phase.absolute_pressure, fractions(phase));
-                        old_volumes[c][a] = mass / point.density;
+                        snapshot.volumes[c][a] = mass / point.density;
                     }
+                    // A supplied property law can change the rounding mode.
+                    reusable = reusable && std::fegetround() == FE_TONEAREST;
                 }
             }
+            if (reusable && capillary)
+                snapshot.capillary_seeds = capillary_seeds;
+            snapshot.reusable_sample = reusable;
         });
 }
 
@@ -498,7 +514,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::verify_conservation()
         .sectional_thermal = sectional_thermal,
         .balanced_forcing = balanced_forcing,
         .split_impulse = bool(result.body_acceleration_m_per_s2 && controller && controller->reacting_source_authority),
-        .old_caloric_scales = old_caloric_scales,
+        .old_caloric_scales = snapshot.caloric_scales,
         .new_caloric_scales = new_caloric_scales,
         .eqmom_source_energy = last_eqmom_source_energy,
         .thermal_evaluations = last_thermal_evaluations,

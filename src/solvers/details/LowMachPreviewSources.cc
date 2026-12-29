@@ -274,11 +274,11 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::compare_sources(
                 fourier = source_stage_detail::fourier_error(evaluated.fourier_gross_resolution,
                     history.previous_fourier_resolution, d->options.thermal_relative_tolerance, mesh);
                 source_residual = source_stage_detail::source_error(sources, history.previous_sources, last_transport,
-                    history.thermodynamic_guess, accepted, *source_options, new_caloric_scales, old_caloric_scales,
+                    history.thermodynamic_guess, accepted, *source_options, new_caloric_scales, snapshot.caloric_scales,
                     event_masses, history.previous_gross_event_masses,
                     eqmom_sources ? eqmom_sources->event_mass_tolerance_kg : 0.);
                 transport_residual = source_stage_detail::transport_error(last_transport, *history.previous_transport,
-                    history.thermodynamic_guess, accepted, d->options, new_caloric_scales, old_caloric_scales);
+                    history.thermodynamic_guess, accepted, d->options, new_caloric_scales, snapshot.caloric_scales);
                 if (coherent_qbmm)
                     shape_residual = source_stage_detail::shape_source_error(sources, history.previous_sources,
                         evaluated.qbmm_cells, qbmm_cells, last_transport, source_options->source_relative_tolerance);
