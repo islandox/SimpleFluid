@@ -29,6 +29,14 @@ template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 void VariableDensityMomentumEquation<Pack, MeshType>::prepare_step(
     const StepInputs& input, ComponentScratch& scratch) const
 {
+    prepare_owned_inputs(input, scratch);
+    scratch.force_density.sync_ghosts();
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+void VariableDensityMomentumEquation<Pack, MeshType>::prepare_owned_inputs(
+    const StepInputs& input, ComponentScratch& scratch) const
+{
     const auto error = detail::capture_local_failure(
         [&]
         {
@@ -86,7 +94,7 @@ void VariableDensityMomentumEquation<Pack, MeshType>::prepare_step(
             }
         });
     // The input checks are local. Agree failures and the extrema of
-    // every step control before any rank starts the force exchange.
+    // every step control before any rank starts exchanging fields.
     using Control = std::common_type_t<double, scalar_type>;
     const Control dt = error ? 0 : input.time_step;
     const Control selection = int(input.ale != nullptr) | (int(input.bidirectional_mass_flux != nullptr) << 1);
@@ -105,7 +113,6 @@ void VariableDensityMomentumEquation<Pack, MeshType>::prepare_step(
             "Variable-density momentum ALE and counterflow selection must agree on every rank.");
     if (global[5] != -global[6])
         throw std::invalid_argument("Variable-density momentum correction policy must agree on every rank.");
-    scratch.force_density.sync_ghosts();
 }
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
@@ -116,6 +123,13 @@ auto VariableDensityMomentumEquation<Pack, MeshType>::close_component(
     if (axis >= 3)
         throw std::out_of_range("Variable-density momentum component must be in [0, 2].");
 
+    return close_axis(axis, input, scratch, ComponentMode::Standalone);
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+auto VariableDensityMomentumEquation<Pack, MeshType>::close_axis(
+    size_t axis, const StepInputs& input, ComponentScratch& scratch, ComponentMode mode) const -> ClosedComponent
+{
     auto closed = detail::collective_stage(
         *d_mesh->owned_cell_map()->getComm(),
         [] { return std::runtime_error("Variable-density momentum component preparation failed on another rank."); },
@@ -126,17 +140,28 @@ auto VariableDensityMomentumEquation<Pack, MeshType>::close_component(
             for (size_t c = 0; c < d_mesh->num_owned_cells(); ++c)
                 old_component(c, 0) = old_velocity(c, axis);
 
-            return ClosedComponent{
-                .terms = {.history = {scratch.old_component, input.time_step},
-                    .face_fluxes = input.mass_flux,
-                    .coefficients = {input.density, scratch.unit_advection_weight, input.dynamic_viscosity,
-                        &input.old_density},
-                    .sources = {.source =
-                                    [force = scratch.force_density.local_read_view(), axis](local_ordinal_type cell)
-                                {
-                                    CHECK_BOUNDS(cell, 0, static_cast<std::ptrdiff_t>(force.extent(0)));
-                                    return force(cell, axis);
-                                }}},
+            if (mode == ComponentMode::SynchronizedSequence)
+            {
+                // Identical mesh and overlap maps. Copy the caller's
+                // current halo without another scalar import per axis.
+                const auto history = input.old_velocity.local_read_view();
+                const auto local = scratch.old_component.local_write_view();
+                for (size_t c = 0; c < local.extent(0); ++c)
+                    local(c, 0) = history(c, axis);
+            }
+            const auto force = mode == ComponentMode::Standalone ? scratch.force_density.local_read_view()
+                                                                 : scratch.force_density.owned_read_view();
+            return ClosedComponent{.terms = {.history = {scratch.old_component, input.time_step},
+                                       .face_fluxes = input.mass_flux,
+                                       .coefficients = {input.density, scratch.unit_advection_weight,
+                                           input.dynamic_viscosity, &input.old_density},
+                                       .sources = {.source =
+                                                       [force, axis](local_ordinal_type cell)
+                                                   {
+                                                       CHECK_BOUNDS(
+                                                           cell, 0, static_cast<std::ptrdiff_t>(force.extent(0)));
+                                                       return force(cell, axis);
+                                                   }}},
                 .boundary = {.condition =
                                  [&boundary = input.boundary, axis](int patch, size_t face)
                              {
@@ -149,7 +174,8 @@ auto VariableDensityMomentumEquation<Pack, MeshType>::close_component(
                 .ale = input.ale,
                 .bidirectional_mass_flux = input.bidirectional_mass_flux};
         });
-    scratch.old_component.sync_ghosts();
+    if (mode != ComponentMode::SynchronizedSequence)
+        scratch.old_component.sync_ghosts();
     return closed;
 }
 } // namespace SimpleFluid

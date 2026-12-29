@@ -90,15 +90,15 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
     const LinearSolverOptions& linear, const FVM::MeshBoundaryCache<Pack, MeshType>* boundary_dynamic_viscosity,
     bool diffusion_correction_in_force)
 {
-    return solve_components(
-        equation, input, velocity, linear, boundary_dynamic_viscosity, diffusion_correction_in_force, nullptr, 0);
+    return solve_components(equation, input, velocity, linear, boundary_dynamic_viscosity,
+        diffusion_correction_in_force, nullptr, 0, false);
 }
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::solve_components(const equation_type& equation,
     const StepInputs& input, velocity_field_type& velocity, const LinearSolverOptions& linear,
     const FVM::MeshBoundaryCache<Pack, MeshType>* boundary_dynamic_viscosity, bool diffusion_correction_in_force,
-    TwoPointGraph* retained, std::uint64_t layout)
+    TwoPointGraph* retained, std::uint64_t layout, bool synchronized_history)
 {
     using scalar_type = typename Pack::scalar_type;
     using Factory = FVM::TransportSystemFactory<Pack, MeshType>;
@@ -121,8 +121,8 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::solve_componen
     const bool compatible = retained && !retained->matrix.is_null() && retained->layout == layout &&
                             retained->matrix->getRowMap().get() == d_mesh->owned_cell_map().get() &&
                             retained->matrix->getColMap().get() == d_mesh->overlap_cell_map().get();
-    const auto controls = collective_detail::linear_controls(
-        linear, linear.absolute_tolerance, linear.max_batch_width, linear.multi_rhs_policy, common_graph, compatible);
+    const auto controls = collective_detail::linear_controls(linear, linear.absolute_tolerance, linear.max_batch_width,
+        linear.multi_rhs_policy, common_graph, compatible, synchronized_history);
     const bool uniform = collective_detail::uniform_controls(*d_mesh->owned_cell_map()->getComm(), controls);
     if (!uniform)
     {
@@ -131,7 +131,11 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::solve_componen
         collective_detail::require_uniform_batch_options(
             *d_mesh, linear, "Momentum linear batch width", "Momentum multi-RHS policy");
     }
-    equation.prepare_step(input, d_scratch);
+    // All owners close x, y and z in this order. Weighted scalar
+    // assembly samples the force callback only on the owning cells.
+    using Mode = typename equation_type::ComponentMode;
+    const auto mode = uniform && synchronized_history ? Mode::SynchronizedSequence : Mode::Sequence;
+    equation.prepare_owned_inputs(input, d_scratch);
     d_geometry.refresh();
     // A boundary callback may be absent on an empty owner. Fall back
     // collectively whenever ranks differ on graph eligibility.
@@ -149,7 +153,7 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::solve_componen
     for (size_t axis = 0; axis < 3; ++axis)
     {
         Reacting::height_timing_detail::Timer assembly(&Reacting::LowMachHeightTiming::momentum_assembly_seconds);
-        auto component = equation.close_component(axis, input, d_scratch);
+        auto component = equation.close_axis(axis, input, d_scratch, mode);
         component.boundary.coefficients = boundary_dynamic_viscosity;
         // Weighted scalar assembly collectively checks lagged-field presence. Explicit treatment
         // with an absent lagged field retains only the two-point diffusion in the matrix.

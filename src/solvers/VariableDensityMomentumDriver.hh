@@ -52,7 +52,7 @@ private:
     SIMPLEFLUID_SOLVERS_LOCAL LinearSolveSummary solve_components(const equation_type& equation,
         const StepInputs& input, velocity_field_type& velocity, const LinearSolverOptions& linear,
         const FVM::MeshBoundaryCache<Pack, MeshType>* boundary_dynamic_viscosity, bool diffusion_correction_in_force,
-        TwoPointGraph* retained, std::uint64_t layout);
+        TwoPointGraph* retained, std::uint64_t layout, bool synchronized_history);
 
     SIMPLEFLUID_LOCAL void assemble_counterflow(
         typename Pack::matrix_type& matrix, const typename equation_type::face_field_type& counterflow) const;

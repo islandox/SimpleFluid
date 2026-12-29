@@ -745,7 +745,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::solve_momentum(Moment
             .ale = ale,
             .bidirectional_mass_flux = momentum.bidirectional ? &*momentum.bidirectional : nullptr},
         d->u, d->momentum_linear, wall_molecular_mu, wall_momentum && wall_momentum->has_deferred_diffusion(),
-        two_point ? &d->momentum_graph : nullptr, mesh.topology().layout_generation());
+        two_point ? &d->momentum_graph : nullptr, mesh.topology().layout_generation(), true);
     if (wall_momentum)
         wall_ledger = wall_momentum->wall_ledger(d->u, d->mu, dt, wall_molecular_mu);
 

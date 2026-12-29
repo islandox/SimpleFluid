@@ -45,8 +45,7 @@ template<SimpleFluid::MeshType MeshType> void momentum_balance(SP<const MeshType
     VariableDensityMomentumEquation<Pack, MeshType> equation(grid);
     VariableDensityMomentumDriver<Pack, MeshType> driver(grid);
     const auto statistics = driver.advance(equation,
-        {old_velocity, old_density, density, mass_flux, viscosity, 0.25,
-            [](auto) { return vec3<double>{4, 8, -4}; }},
+        {old_velocity, old_density, density, mass_flux, viscosity, 0.25, [](auto) { return vec3<double>{4, 8, -4}; }},
         velocity);
     EXPECT_TRUE(statistics.converged);
     for (size_t c = 0; c < grid->num_owned_cells(); ++c)
@@ -192,6 +191,40 @@ TEST(VariableDensityMomentumTest, ComponentWallChangesAndLateRejectionPreserveVe
     }
 }
 
+TEST(VariableDensityMomentumTest, StandaloneComponentsImportUnsynchronizedVelocityAndExposeOverlapForces)
+{
+    auto geometry = std::make_shared<Handle::Cartesian>(Vec3D<ArrReal>{{{0, 1, 2}, {0, 1}, {0, 1}}});
+    auto grid = std::make_shared<Handle>(geometry, Handle::DistributionOptions{.allow_empty_partitions = true});
+    using Equation = VariableDensityMomentumEquation<Pack, Handle>;
+    using LO = Pack::local_ordinal_type;
+    Equation equation(grid);
+    Equation::ComponentScratch scratch(grid);
+    Equation::field_type density(grid, 1., "density"), viscosity(grid, 0., "viscosity");
+    Equation::velocity_field_type velocity(grid, vec3<double>{}, "velocity");
+    Equation::face_field_type rates(grid, 0., "rates");
+    const auto magnitude = [&](LO cell) { return grid->cell_centroid(cell).x < 1. ? 5. : 11.; };
+    for (size_t c = 0; c < grid->num_owned_cells(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        velocity.set_owned_value(cell, {1., magnitude(cell), 0.});
+    }
+    Equation::StepInputs input{velocity, density, density, rates, viscosity, .125,
+        [&](LO cell) { return vec3<double>{0., -2. * magnitude(cell), 0.}; }};
+    equation.prepare_step(input, scratch);
+    const auto comm = grid->owned_cell_map()->getComm();
+    if (comm->getSize() > 1)
+        EXPECT_THROW(
+            (void) equation.close_component(comm->getRank() == 0 ? 0 : 1, input, scratch), std::invalid_argument);
+    EXPECT_THROW((void) equation.close_component(3, input, scratch), std::out_of_range);
+    const auto component = equation.close_component(1, input, scratch);
+    for (size_t c = 0; c < grid->num_local_cells(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        EXPECT_EQ(component.terms.history.old_values.local_value(cell), magnitude(cell));
+        EXPECT_EQ(component.terms.sources.source(cell), -2. * magnitude(cell));
+    }
+}
+
 TEST(VariableDensityMomentumTest, CanonicalFaceMassFluxIsNotMultipliedByDensityAgain)
 {
     auto geometry = std::make_shared<Handle::Cartesian>(Vec3D<ArrReal>{{{0, 1, 2}, {0, 1}, {0, 1}}});
@@ -270,8 +303,8 @@ TEST(VariableDensityMomentumTest, TwoDirectionalStreamsAdvectTangentialVelocityE
     // The expected velocities solve the two directional convection rows with old masses one,
     // dt=1 and new masses 1 - (forward-backward), 1 + (forward-backward).
     const std::array cases{std::array{.5, .5, 1.25, -.25}, std::array{1., .5, 1.4, .2}, std::array{.5, 1., .8, -.4}};
-    VariableDensityMomentumEquation<Pack, Handle>::StepInputs input{old_velocity, old_density, density, net,
-        viscosity, 1.};
+    VariableDensityMomentumEquation<Pack, Handle>::StepInputs input{
+        old_velocity, old_density, density, net, viscosity, 1.};
     input.bidirectional_mass_flux = &common;
     double local_max_error = 0.;
     for (const auto& [forward, backward, left_velocity, right_velocity] : cases)
@@ -389,8 +422,8 @@ TEST(VariableDensityMomentumTest, NativeALEStorageAndForceUseAcceptedOldAndTrial
         VariableDensityMomentumEquation<Pack, Handle> equation(grid);
         VariableDensityMomentumDriver<Pack, Handle> driver(grid);
         const vec3<double> force{4., 8., -4.};
-        VariableDensityMomentumEquation<Pack, Handle>::StepInputs input{old_velocity, old_density, density, flux,
-            viscosity, dt, [force](auto) { return force; }};
+        VariableDensityMomentumEquation<Pack, Handle>::StepInputs input{
+            old_velocity, old_density, density, flux, viscosity, dt, [force](auto) { return force; }};
         input.ale = &ale;
         const auto statistics = driver.advance(equation, input, velocity);
         EXPECT_TRUE(statistics.converged);

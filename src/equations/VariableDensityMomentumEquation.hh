@@ -87,6 +87,19 @@ public:
     ClosedComponent close_component(size_t axis, const StepInputs& input, ComponentScratch& scratch) const;
 
 private:
+    template<TpetraTypePack, SimpleFluid::MeshType> friend class VariableDensityMomentumDriver;
+    // Standalone components expose synchronized force samples. The
+    // driver's fixed sequence consumes sources only on owned rows.
+    enum class ComponentMode
+    {
+        Standalone,
+        Sequence,
+        SynchronizedSequence
+    };
+    SIMPLEFLUID_EQUATIONS_LOCAL void prepare_owned_inputs(const StepInputs& input, ComponentScratch& scratch) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL ClosedComponent close_axis(
+        size_t axis, const StepInputs& input, ComponentScratch& scratch, ComponentMode mode) const;
+
     SP<const MeshType> d_mesh;
 };
 } // namespace SimpleFluid

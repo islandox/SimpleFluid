@@ -55,6 +55,11 @@ with an invalidated numeric setup. Only a completed velocity solve
 returns the graph to the workspace. Other stencils remain local to a
 single momentum advance.
 
+The three components run in a fixed order. Their source callbacks use
+owned force rows, and the old velocity already has a synchronized
+overlap on the same mesh. Standalone equation calls retain component
+agreement, scalar history imports and overlap force access.
+
 Each unbound carrier group can retain its upwind matrix graph and RHS
 storage. All interior neighbors occur in this zero-diffusion graph even
 when the local rate vanishes or reverses. A change in layout, maps or
