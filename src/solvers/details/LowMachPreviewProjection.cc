@@ -364,6 +364,8 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
         {
             check_corrector_budget(current.iteration, projected, flux_change, viscous_error, vessel_thermal_residual,
                 turbulent_thermal_residual);
+            if (current.iteration > 0 && !converged && step.screening && eqmom_sources)
+                step.damp_restage_pressure(trial, *eqmom_sources);
             step.residual = volume_move && converged ? volume.volume_residual_m3 : predicted;
             return Outcome::Restage;
         }

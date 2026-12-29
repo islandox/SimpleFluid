@@ -6,9 +6,38 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 
 namespace SimpleFluid::Reacting
 {
+void vented_detail::CoupledStep::damp_restage_pressure(
+    Flow::State& guess, const eqmom_native_detail::SourceBatch& sources) const
+{
+    // The next height starts a fresh source partition. A full pressure rise
+    // from a newly refined forming sample can cross shutoff on that fresh
+    // partition and reverse the next projection. Dampen just the seed before
+    // the height predictor adds its cap response.
+    for (size_t c = 0; c < guess.cells.size(); ++c)
+    {
+        auto& cell = guess.cells[c];
+        const double projected = guess.thermodynamic_pressure + cell.mechanical_pressure;
+        for (size_t a = 0; a < cell.phases.size(); ++a)
+        {
+            const auto& sample = response[c * cell.phases.size() + a];
+            if (!sample.forming || projected <= sample.pressure)
+                continue;
+            const auto& receipt = *sources.cells[c][a];
+            if (!receipt.reused_substep_schedule || receipt.refinements == 0)
+                continue;
+            const double pressure = std::midpoint(sample.pressure, projected);
+            cell.mechanical_pressure = pressure - guess.thermodynamic_pressure;
+            for (auto& phase : cell.phases)
+                phase.absolute_pressure = pressure;
+            break; // All forming families share the same liquid pressure.
+        }
+    }
+}
+
 double vented_detail::CoupledStep::GasResponse::update_forming(double p, double source, double mass, double volume,
     double fixed_compliance, const eqmom_native_detail::SourceReceipt& receipt, const SpeciesCatalog& catalog)
 {

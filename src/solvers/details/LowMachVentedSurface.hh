@@ -14,7 +14,8 @@
 namespace SimpleFluid::Reacting::eqmom_native_detail
 {
 struct SourceReceipt;
-}
+struct SourceBatch;
+} // namespace SimpleFluid::Reacting::eqmom_native_detail
 
 namespace SimpleFluid::Reacting::vented_detail
 {
@@ -119,6 +120,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
     std::optional<double> screening;
     bool support_changed = false; ///< Local latch until the next height proposal.
     bool stable_response = false; ///< Agreed across all ranks for the current proposal.
+    void damp_restage_pressure(Flow::State& guess, const eqmom_native_detail::SourceBatch& sources) const;
     void update_screening(
         const Mesh& mesh, const Flow::State& accepted, std::span<const double> susceptibility, double dt);
 

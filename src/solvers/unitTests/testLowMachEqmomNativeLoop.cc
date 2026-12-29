@@ -85,6 +85,86 @@ class LowMachEqmomNativeLoop : public testing::Test
     }
 };
 
+TEST_F(LowMachEqmomNativeLoop, RefinedBirthRestageStaysOnTheFormingSideOfShutoff)
+{
+    const auto mesh = grid({0., 1.});
+    constexpr double sampled = 146261.99668179356, projected = 146502.07238137315;
+    constexpr double datum = 101325., shutoff = 146450.;
+    // A second corrector refined the active source. At the new height the
+    // cold partition would switch off for the full projected pressure.
+    constexpr double cap_increment = .117;
+    ASSERT_GT(projected + cap_increment, shutoff);
+    const auto nc = mesh->num_owned_cells();
+    Flow::State guess;
+    guess.thermodynamic_pressure = datum;
+    guess.cells.resize(nc);
+    eqmom_native_detail::SourceBatch sources{};
+    sources.cells.resize(nc);
+    vented_detail::CoupledStep step;
+    step.response.resize(nc * 3);
+    for (size_t c = 0; c < nc; ++c)
+    {
+        auto& cell = guess.cells[c];
+        cell.mechanical_pressure = projected - datum;
+        cell.phases.resize(3);
+        sources.cells[c].resize(3);
+        for (size_t a = 1; a < 3; ++a)
+        {
+            auto& receipt = sources.cells[c][a].emplace();
+            receipt.reused_substep_schedule = true;
+            receipt.refinements = 8;
+            auto& sample = step.response[c * 3 + a];
+            sample.pressure = sampled;
+            sample.forming = true;
+        }
+    }
+    step.damp_restage_pressure(guess, sources);
+    int active = 0;
+    for (const auto& cell : guess.cells)
+    {
+        // Two forming families still warrant just one correction.
+        constexpr double expected = (sampled + projected) / 2.;
+        EXPECT_EQ(datum + cell.mechanical_pressure, expected);
+        for (const auto& phase : cell.phases)
+            EXPECT_EQ(phase.absolute_pressure, expected);
+        active += cell.phases[0].absolute_pressure + cap_increment < shutoff;
+    }
+    EXPECT_EQ(sum(*mesh, active), 1);
+}
+
+TEST_F(LowMachEqmomNativeLoop, RefinedBirthRestageLeavesOtherPressureGuessesIntact)
+{
+    const auto mesh = grid({0., 1., 2., 3., 4.});
+    Flow::State guess;
+    guess.thermodynamic_pressure = 100.;
+    eqmom_native_detail::SourceBatch sources{};
+    vented_detail::CoupledStep step;
+    for (size_t c = 0; c < mesh->num_owned_cells(); ++c)
+    {
+        const auto z = mesh->cell_centroid(static_cast<LO>(c)).z;
+        auto& cell = guess.cells.emplace_back();
+        cell.mechanical_pressure = 20.;
+        cell.phases.resize(2);
+        for (auto& phase : cell.phases)
+            phase.absolute_pressure = 120.;
+        auto& receipt = sources.cells.emplace_back(2)[1].emplace();
+        receipt.reused_substep_schedule = z >= 1.;
+        receipt.refinements = z >= 1. && z < 2. ? 0 : 1;
+        step.response.emplace_back();
+        auto& gas = step.response.emplace_back();
+        gas.forming = z < 2. || z >= 3.;
+        gas.pressure = z >= 3. ? 130. : 110.;
+    }
+    // Fresh partition, unchanged partition, inactive, and falling pressure.
+    step.damp_restage_pressure(guess, sources);
+    for (const auto& cell : guess.cells)
+    {
+        EXPECT_EQ(cell.mechanical_pressure, 20.);
+        for (const auto& phase : cell.phases)
+            EXPECT_EQ(phase.absolute_pressure, 120.);
+    }
+}
+
 TEST_F(LowMachEqmomNativeLoop, RisingPressureBoundsDecayOnAFormingPlateau)
 {
     // With unit specific volume and unit compression, the resolved secant

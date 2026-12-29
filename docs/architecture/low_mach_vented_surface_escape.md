@@ -265,6 +265,16 @@ $v+(v-v_{\rm prev})(m-\Delta s)/\Delta s$ when it lies between
 $v/2$ and $v$, otherwise use $v$. This leaves the source schedule,
 material transfers and convergence comparisons intact.
 
+A move after a held height starts a fresh partition. If a forming
+sample just refined a retained partition, a full pressure rise can
+switch births off on the fresh partition and reverse the next projection.
+On such an unconverged screened move, seed the cell at the midpoint of
+the sampled liquid pressure and the higher projected pressure. Apply
+this once per cell to the mechanical pressure and all phase pressures,
+before adding the cap response. Falling pressure, first correctors and
+unchanged partitions keep the ordinary projection. The move decision
+and all physical checks use the undamped values.
+
 ### Height response of a screened column
 
 For full-height motion with active screening, use the pressure operator
