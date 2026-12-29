@@ -29,7 +29,6 @@ using collective_detail::collective_local_validation;
 using collective_detail::require_uniform_value;
 using Sum = detail::CompensatedSum<double>;
 
-
 EqmomSolverBinding binding(const Flow::Options& options, size_t a, std::shared_ptr<const MixtureThermodynamics> eos)
 {
     return {options.eqmom_families[a], std::move(eos),
@@ -256,10 +255,11 @@ void certify_initial(const Flow::Options& options, Flow::CellState& cell, std::v
     }
 }
 
-void recover_drift(const Flow::Options& options, Flow::CellState& cell, double bulk_volume)
+bool recover_drift(const Flow::Options& options, Flow::CellState& cell, double bulk_volume)
 {
     if (options.eqmom_families.empty())
-        return;
+        return false;
+    bool moving_sample = false;
     cell.eqmom_kinetic_drift_momentum.resize(cell.phases.size());
     for (size_t a = 0; a < cell.phases.size(); ++a)
     {
@@ -275,6 +275,7 @@ void recover_drift(const Flow::Options& options, Flow::CellState& cell, double b
         const auto recovered = recover_eqmom_cell(fields, state);
         if (!law)
         {
+            moving_sample |= *state.drift_velocity != Vector{};
             *result = *state.drift_velocity * recovered.mass_kg;
             continue;
         }
@@ -285,6 +286,7 @@ void recover_drift(const Flow::Options& options, Flow::CellState& cell, double b
         {
             sample.gas_volume_fraction = gas_fraction;
             const auto drift = sample_slip(*law, sample, state);
+            moving_sample |= drift != Vector{};
             for (size_t axis = 0; axis < components.size(); ++axis)
                 detail::binary64::append_product(
                     components[axis], sample.point.weight * sample.point.physical_mass_kg, drift.component(axis));
@@ -295,6 +297,7 @@ void recover_drift(const Flow::Options& options, Flow::CellState& cell, double b
             require(std::isfinite(result->component(axis)), "Sectional EQMOM endpoint drift momentum is nonfinite.");
         }
     }
+    return moving_sample;
 }
 
 void validate_accepted_stock(const Flow::Options& options, const Flow::CellState& cell)
@@ -499,7 +502,7 @@ PhaseFaces transport(const Flow::Options& options, std::span<const std::shared_p
     const Flow::State& accepted, Flow::State& trial, const Face& absolute_carrier, double dt,
     const FVM::ALEControlVolumeState* ale, std::span<const EqmomPlanarFaceGeometry> old_faces,
     const std::vector<std::vector<double>>& old_volumes, std::vector<std::vector<double>>& advected_volumes,
-    Flow::Diagnostics& diagnostics, double& local_energy_transport,
+    Flow::Diagnostics& diagnostics, double& local_energy_transport, bool& moving_sample,
     const vented_detail::Boundary* vented)
 {
     if (options.eqmom_families.empty())
@@ -551,8 +554,14 @@ PhaseFaces transport(const Flow::Options& options, std::span<const std::shared_p
                     kinetic->beta_reduction = model.beta_reduction;
                     if (const auto* law = slip_law(options, a))
                     {
-                        kinetic->slip = [law](const auto& point, const auto& cell)
-                        { return sample_slip(*law, point, cell); };
+                        // Opposing samples can cancel in an integrated packet.
+                        // Observe the synchronous donor calls without resampling.
+                        kinetic->slip = [law, &moving_sample](const auto& point, const auto& cell)
+                        {
+                            const auto slip = sample_slip(*law, point, cell);
+                            moving_sample |= slip != Vector{};
+                            return slip;
+                        };
                         kinetic->continuous_normal_speed_bound = law->continuous_normal_speed_bound;
                     }
                 }

@@ -55,7 +55,8 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::transport_material(Co
         transport_explicit_families(current);
     height_timing_detail::Timer eqmom_timer(&LowMachHeightTiming::eqmom_transport_seconds, has_eqmom);
     current.eqmom_faces = eqmom_native_detail::transport(d->options, d->eos, accepted, trial, d->trial_flux, dt, ale,
-        eqmom_old_faces, snapshot.volumes, current.adv_volumes, result, current.local_energy_transport, vented);
+        eqmom_old_faces, snapshot.volumes, current.adv_volumes, result, current.local_energy_transport,
+        current.moving_sample, vented);
 
     eqmom_timer.stop();
     prepare_phase_fluxes(current);

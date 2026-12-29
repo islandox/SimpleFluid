@@ -26,14 +26,15 @@ SIMPLEFLUID_SOLVERS_LOCAL void certify_initial(const Flow::Options& options, Flo
     std::vector<std::vector<detail::CompensatedSum<double>>>& projection);
 SIMPLEFLUID_SOLVERS_LOCAL void validate_accepted_stock(const Flow::Options& options, const Flow::CellState& cell);
 
-SIMPLEFLUID_SOLVERS_LOCAL void recover_drift(const Flow::Options& options, Flow::CellState& cell, double bulk_volume);
+/** Recover the endpoint drift momentum and report any nonzero sample slip. */
+SIMPLEFLUID_SOLVERS_LOCAL bool recover_drift(const Flow::Options& options, Flow::CellState& cell, double bulk_volume);
 
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL PhaseFaces transport(const Flow::Options& options,
     std::span<const std::shared_ptr<const MixtureThermodynamics>> eos, const Flow::State& accepted, Flow::State& trial,
     const Face& absolute_carrier, double dt, const FVM::ALEControlVolumeState* ale,
     std::span<const eqmom_transport_detail::EqmomPlanarFaceGeometry> old_faces,
     const std::vector<std::vector<double>>& old_volumes, std::vector<std::vector<double>>& advected_volumes,
-    Flow::Diagnostics& diagnostics, double& local_energy_transport,
+    Flow::Diagnostics& diagnostics, double& local_energy_transport, bool& moving_sample,
     const vented_detail::Boundary* vented = nullptr);
 
 SIMPLEFLUID_SOLVERS_LOCAL void reduce_projections(const Mesh& mesh,

@@ -30,6 +30,65 @@ protected:
     }
 };
 
+TEST_F(LowMachPressurePredictor, StationaryIncrementChecksTheGroundedRowAndAllPhysicalRates)
+{
+    std::vector<double> rhs, weights;
+    // With L=16 the two free rows give sqrt(98), but the omitted
+    // gauge row raises the compatible norm to sqrt(294) > L.
+    const std::array target{14., -7., -7.};
+    for (int i = 0; i < 3; ++i)
+        if (i % comm->getSize() == comm->getRank())
+        {
+            rhs.push_back(target[i]);
+            weights.push_back(1. / 3.);
+        }
+    const auto norm = [&](double physical, double linear, double defect = 0.)
+    { return stationary_pressure_norm(*comm, rhs, weights, defect, physical, linear); };
+    EXPECT_FALSE(norm(128., 16.));
+    EXPECT_FALSE(norm(128., 1.e200));
+    for (double& value : rhs)
+        value *= .5;
+    const auto half = norm(128., 16.);
+    ASSERT_TRUE(half);
+    EXPECT_NEAR(*half / std::sqrt(73.5), 1., 8. * std::numeric_limits<double>::epsilon());
+    EXPECT_FALSE(norm(128., 8.));
+    EXPECT_FALSE(norm(128., comm->getRank() == 0 ? 0. : 16.));
+    // Retain a measurable norm when its unscaled square would underflow.
+    for (double& value : rhs)
+        value = std::ldexp(value, -600);
+    const auto tiny = norm(128., 1.e200);
+    ASSERT_TRUE(tiny);
+    EXPECT_NEAR(std::ldexp(*tiny, 600) / std::sqrt(73.5), 1., 8. * std::numeric_limits<double>::epsilon());
+    for (double& value : rhs)
+        value = std::ldexp(value, 600);
+    // Subtracting a uniform defect leaves compatible rows within the
+    // linear gate, but an unmodified physical row still exceeds 128.
+    for (double& value : rhs)
+        value += 128.;
+    EXPECT_FALSE(norm(128., 16., 384.));
+}
+
+TEST_F(LowMachPressurePredictor, StationaryIncrementResolvesSubnormalRowsOnOneOrSeveralOwners)
+{
+    constexpr double smallest = std::numeric_limits<double>::denorm_min();
+    for (bool distributed : {false, true})
+    {
+        std::vector<double> rhs, weights;
+        for (int i = 0; i < 4; ++i)
+            if ((distributed ? i % comm->getSize() : 0) == comm->getRank())
+            {
+                rhs.push_back(i % 2 ? -smallest : smallest);
+                weights.push_back(.25);
+            }
+        // Four equal magnitudes have norm twice the smallest positive
+        // number, including with all four rows on the same rank.
+        EXPECT_FALSE(stationary_pressure_norm(*comm, rhs, weights, 0., 8. * smallest, smallest));
+        const auto norm = stationary_pressure_norm(*comm, rhs, weights, 0., 16. * smallest, 2. * smallest);
+        ASSERT_TRUE(norm);
+        EXPECT_EQ(*norm, 2. * smallest);
+    }
+}
+
 TEST_F(LowMachPressurePredictor, ExactRootOnEitherSideAndNoSolveAtTheKink)
 {
     std::array<GasResponse, 1> gas;

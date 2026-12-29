@@ -117,6 +117,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
     double residual = 0.;
     using GasResponse = vented_detail::GasResponse;
     bool predict = false;
+    bool stationary_contact = false; ///< Local eligibility for an exactly zero pressure increment.
     double pressure_tolerance = 0.;
     std::vector<PressureInterval> intervals;
     std::vector<double> fixed_compliance;
@@ -166,6 +167,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
     void reset_pressure_response()
     {
         predict = false;
+        stationary_contact = false;
         intervals.clear();
         response.clear();
         fixed_compliance.clear();

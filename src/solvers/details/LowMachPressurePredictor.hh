@@ -5,16 +5,61 @@
 
 #include "parallel/CollectiveAgreement.hh"
 #include "solvers/details/LowMachGasResponse.hh"
+#include "utils/CompensatedSum.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <span>
 #include <vector>
 
 namespace SimpleFluid::Reacting::vented_detail
 {
+/** Check the zero increment against the raw continuity rows and the
+ * compatible L2 norm, including the row eliminated by grounding.
+ */
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL inline std::optional<double> stationary_pressure_norm(
+    const Teuchos::Comm<int>& comm, std::span<const double> rhs, std::span<const double> weights, double defect,
+    double physical_limit, double linear_limit)
+{
+    const double limit = std::min(linear_limit, physical_limit / 8.);
+    // Scale individual rows before squaring. A sequence of local hypot
+    // updates can round a whole set of subnormal rows down to one.
+    double largest = 0.;
+    for (size_t c = 0; c < rhs.size(); ++c)
+    {
+        const double residual = std::fma(-defect, weights[c], rhs[c]);
+        if (!(std::abs(rhs[c]) <= physical_limit) || !std::isfinite(residual))
+        {
+            largest = std::numeric_limits<double>::infinity();
+            break;
+        }
+        largest = std::max(largest, std::abs(residual));
+    }
+    const std::array local{largest, limit > 0. && std::isfinite(limit) ? -limit : 0.};
+    std::array<double, 2> global{};
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 2, local.data(), global.data());
+    if (global[1] == 0. || global[0] > -global[1])
+        return std::nullopt;
+    if (global[0] == 0.)
+        return 0.;
+    SimpleFluid::detail::CompensatedSum<double> squares;
+    for (size_t c = 0; c < rhs.size(); ++c)
+    {
+        const double scaled = std::fma(-defect, weights[c], rhs[c]) / global[0];
+        squares += scaled * scaled;
+    }
+    const double local_sum = squares.value();
+    double sum = 0.;
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &local_sum, &sum);
+    const double norm = std::sqrt(sum);
+    if (norm <= -global[1] / global[0] && norm * global[0] <= -global[1])
+        return norm * global[0];
+    return std::nullopt;
+}
+
 struct SIMPLEFLUID_SOLVERS_LOCAL PressurePredictor
 {
     std::span<const GasResponse> response;

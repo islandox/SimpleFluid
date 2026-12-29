@@ -145,6 +145,7 @@ private:
         std::vector<qbmm_kinetic_detail::FaceIntegrals> explicit_faces;
         std::vector<double> before, after;
         eqmom_native_detail::PhaseFaces eqmom_faces;
+        bool moving_sample = false; ///< Local evidence for the stationary pressure guess.
     };
 
     // Construct the momentum fields only after the uniform pressure root has succeeded.
@@ -244,6 +245,7 @@ private:
     void finish_face_momentum(
         const MomentumPacketViews& output, FaceBalance& totals, size_t f, double relative_carrier, double duration);
     void prepare_directional_fields(MomentumState& momentum, bool counterflow, bool drift) const;
+    bool unforced_stationary_contact(const CorrectorState& current, const MomentumState& momentum) const;
     void recover_properties(const CorrectorState& current, PressureClosure& closure, MomentumState& momentum);
     void update_viscosity(const PressureClosure& closure);
     void prepare_pressure_gradient(const MomentumState& momentum, bool body_forced);

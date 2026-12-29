@@ -183,6 +183,29 @@ combined, including pressure-domain retries. Exhaustion rejects the step.
 The v14 surface signature binds `coupled-picard-v1`. Both settings of
 `warm_start_height_iterations` select the same coupled behavior.
 
+### Unforced stationary contacts
+
+For a coupled sectional step the initial zero pressure increment can
+already satisfy the projected system. Resolving a roundoff-sized volume
+mismatch with a new velocity can transport trace gas into a vacant
+neighbor even when there is no physical drive.
+
+This initial guess is available only on the first height, under
+round-to-nearest with the same SSE constraints as the accepted EOS
+samples. It requires stationary stocks, zero bulk and sampled velocities,
+uniform ambient pressure, no sweep, no physical source and no directional
+transfer. A nonzero source, an active collision or loss of stationarity
+on any rank disables it for the step. Each recovered phase must
+preserve its pressure and temperature exactly and reproduce its energy
+to within eight binary64 epsilons relative to the accepted stock.
+The local occupancy error must fit both the solver tolerance and eight
+binary64 epsilons.
+The full compatible L2 residual, including the original gauge row, must
+pass the linear bound and one eighth of the physical continuity limit.
+The unmodified physical rows must also pass. Pressure recovery, repeated
+source and transport evaluation, event checks and final conservation all
+remain mandatory.
+
 ### Pressure-sensitive gas volume
 
 In a coupled sectional preview the pressure projection uses the signed

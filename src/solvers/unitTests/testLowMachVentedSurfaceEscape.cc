@@ -2613,9 +2613,18 @@ struct NucleatingColumn
 
     static constexpr double close_pressure = pressure - 171., close_width = 5.;
     static constexpr double film_birth_pressure = pressure - 125., film_birth_width = 5.;
+    static ArrReal repeated_edges(size_t columns)
+    {
+        ArrReal edges(columns + 1);
+        for (size_t i = 0; i <= columns; ++i)
+            edges[i] = area * static_cast<double>(i);
+        return edges;
+    }
     explicit NucleatingColumn(HeightCoupling coupling, double rate = maximum_birth_rate, bool grow = false,
-        Activation law = Activation::Standard, bool split = false, SwitchingProbe* probe = nullptr)
-        : mesh(vessel({0., .02, .04, .06, depth}, split ? ArrReal{0., area / 2., area} : ArrReal{0., area}, split))
+        Activation law = Activation::Standard, bool split = false, SwitchingProbe* probe = nullptr, size_t columns = 1,
+        double initial_heat = 0.)
+        : mesh(vessel({0., .02, .04, .06, depth}, split ? ArrReal{0., area / 2., area} : repeated_edges(columns),
+              split || columns > 1))
     {
         const bool trace_film = law == Activation::TraceFilm;
         const bool sectional = law == Activation::Sectional;
@@ -2713,7 +2722,9 @@ struct NucleatingColumn
         surface.mesh = mesh;
         surface.top_boundary = cap;
         surface.ambient_pressure = pressure;
-        surface.vessel = {.bottom_elevation = 0., .top_elevation = 2 * depth, .cross_section_area = area};
+        surface.vessel = {.bottom_elevation = 0.,
+            .top_elevation = 2 * depth,
+            .cross_section_area = area * static_cast<double>(columns)};
         surface.coupling.minimum_absolute_pressure = thermo_domain.minimum_pressure;
         surface.coupling.maximum_absolute_pressure = thermo_domain.maximum_pressure;
         surface.escape_eqmom = true;
@@ -2741,12 +2752,16 @@ struct NucleatingColumn
             reacting.eqmom_substep_controls.emplace().relative_tolerance = .02;
         reacting.vented_surface = std::make_shared<const MixtureVentedSurfaceOptions>(surface);
         reacting.source_identity = "delayed heat extraction in the lower cell";
-        reacting.source = [mesh = mesh, split](const CoupledReactionContext& context, double)
+        reacting.source = [mesh = mesh, split, initial_heat](const CoupledReactionContext& context, double)
         {
             ReactionSourceInput input;
-            if (context.reaction.environment.time >= interval &&
-                mesh->cell_centroid(static_cast<LO>(context.owned_cell)).z < .02)
-                input.heat.integratedEnergy = split ? cooling / 2. : cooling;
+            if (mesh->cell_centroid(static_cast<LO>(context.owned_cell)).z < .02)
+            {
+                if (context.reaction.environment.time >= interval)
+                    input.heat.integratedEnergy = split ? cooling / 2. : cooling;
+                else if (initial_heat != 0.)
+                    input.heat.integratedEnergy = initial_heat;
+            }
             return input;
         };
         const auto enthalpy = std::make_shared<const PartialMolarEnthalpyLaw>(
@@ -2875,6 +2890,104 @@ struct NucleatingColumn
             total(*mesh, local.energy), total(*mesh, local.solvent_moles)};
     }
 };
+
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardStationaryContactsKeepTheirVacantNeighbors)
+{
+    using Column = NucleatingColumn;
+    // Replication gives nonidentical binary spacings at the same exact
+    // rest state. Only the third layer contains gas.
+    for (const auto& [copies, sectional] : {std::pair{1u, false}, std::pair{4u, false}, std::pair{4u, true}})
+    {
+        SCOPED_TRACE(copies);
+        SCOPED_TRACE(sectional);
+        Column column(HeightCoupling::CoupledPicard, sectional ? 1.7e13 : 70000., false,
+            sectional ? Column::Activation::Sectional : Column::Activation::TraceFilm, false, nullptr, copies);
+        const auto initial = column.flow->state();
+        const auto cold = column.controller->preview(Column::interval);
+        check_coupled_height_work(cold, Column::corrector_budget);
+        const auto& diagnostics = cold.diagnostics();
+        EXPECT_EQ(diagnostics.flow.source_evaluations, 2);
+        EXPECT_EQ(diagnostics.population_births[vapor], 0.);
+        const auto& linear = diagnostics.flow.pressure_linear;
+        EXPECT_TRUE(linear.converged);
+        EXPECT_EQ(linear.iterations, 0);
+        EXPECT_LE(linear.achieved_tolerance, column.flow->options().linear.tolerance);
+        for (const auto& frame : diagnostics.vented_surface->height_timings)
+            EXPECT_EQ(frame.pressure.krylov_passes, 0u);
+        // The independently recovered maximum residual bounds the L2
+        // norm on all rows, including the grounded one.
+        const auto maximum = diagnostics.flow.vented_surface->compatible_continuity_residual;
+        EXPECT_GE(linear.rhs_norm, maximum);
+        EXPECT_LE(
+            linear.rhs_norm, std::sqrt(4. * copies) * maximum * (1. + 8. * std::numeric_limits<double>::epsilon()));
+        EXPECT_EQ(linear.column_statistics.size(), 1u);
+        if (!linear.column_statistics.empty())
+        {
+            EXPECT_TRUE(linear.column_statistics[0].skipped_zero);
+            EXPECT_EQ(linear.column_statistics[0].true_residual_norm, linear.rhs_norm);
+        }
+        EXPECT_EQ(diagnostics.vented_surface->geometry_elevation, Column::depth);
+        EXPECT_TRUE(vented_detail::satisfies_flow_gates(column.flow->options(), diagnostics.flow));
+        for (size_t c = 0; c < initial.cells.size(); ++c)
+        {
+            const auto& before = initial.cells[c];
+            const auto& after = cold.state().cells[c];
+            EXPECT_EQ(after.velocity, Vector{});
+            EXPECT_EQ(after.mechanical_pressure, 0.);
+            EXPECT_EQ(after.phase_numbers, before.phase_numbers);
+            EXPECT_EQ(after.eqmom_shape, before.eqmom_shape);
+            for (size_t a = 0; a < before.phases.size(); ++a)
+            {
+                EXPECT_EQ(after.phases[a].moles, before.phases[a].moles);
+                EXPECT_EQ(after.phases[a].temperature, before.phases[a].temperature);
+                EXPECT_EQ(after.phases[a].absolute_pressure, before.phases[a].absolute_pressure);
+                EXPECT_NEAR(after.phases[a].internal_energy, before.phases[a].internal_energy,
+                    8. * std::numeric_limits<double>::epsilon() * std::abs(before.phases[a].internal_energy));
+            }
+        }
+        column.controller->commit(cold);
+        for (const auto rate : accepted_flux(*column.flow))
+            EXPECT_EQ(rate, 0.);
+        const auto before = column.inventory(column.flow->state());
+        // Cooling turns on at the next step. Exercise the ordinary nonzero solve.
+        const auto active = column.controller->preview(Column::interval);
+        check_coupled_height_work(active, Column::corrector_budget);
+        const auto& cooled = active.diagnostics();
+        EXPECT_GT(cooled.population_births[vapor], 0.);
+        EXPECT_TRUE(vented_detail::satisfies_flow_gates(column.flow->options(), cooled.flow));
+        const auto after = column.inventory(active.state());
+        near(before.dissolved_moles - after.dissolved_moles, after.gas_moles - before.gas_moles,
+            after.gas_moles - before.gas_moles);
+        near(after.count - before.count, cooled.population_births[vapor], cooled.population_births[vapor]);
+        near(after.energy - before.energy, copies * Column::cooling + cooled.flow.pressure_work,
+            copies * Column::cooling);
+    }
+}
+
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardSubUlpHeatOnOneOwnerStillUsesThePressureSolver)
+{
+    using Column = NucleatingColumn;
+    // Heat reaches only the bottom cell. Rounding the liquid stock alone
+    // would miss the drive and admit the stationary pressure guess.
+    constexpr double heat = 0x1p-40;
+    Column column(HeightCoupling::CoupledPicard, 1.7e13, false, Column::Activation::Sectional, false, nullptr, 1, heat);
+    const auto initial = column.flow->state();
+    for (size_t c = 0; c < initial.cells.size(); ++c)
+        if (column.mesh->cell_centroid(static_cast<LO>(c)).z < .02)
+        {
+            const auto energy = initial.cells[c].phases[solution].internal_energy;
+            EXPECT_EQ(energy + heat, energy);
+        }
+    const auto trial = column.controller->preview(Column::interval);
+    check_coupled_height_work(trial, Column::corrector_budget);
+    const auto& diagnostics = trial.diagnostics();
+    EXPECT_EQ(diagnostics.external_heat, heat);
+    EXPECT_TRUE(vented_detail::satisfies_flow_gates(column.flow->options(), diagnostics.flow));
+    size_t passes = 0;
+    for (const auto& frame : diagnostics.vented_surface->height_timings)
+        passes += frame.pressure.krylov_passes;
+    EXPECT_GE(passes, static_cast<size_t>(diagnostics.flow.source_evaluations));
+}
 
 TEST_F(LowMachVentedSurfaceEscape, CoupledPicardNucleatingColumnIsInvariantUnderCapSubdivision)
 {

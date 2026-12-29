@@ -327,6 +327,106 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_directional_f
         momentum.drift_momentum->sync_ghosts();
 }
 
+bool LowMachMixtureSolver::Implementation::LowMachPreview::unforced_stationary_contact(
+    const CorrectorState& current, const MomentumState& momentum) const
+{
+    const auto& guess = history.thermodynamic_guess;
+    if (vented->coupled->evaluations != current.iteration + 1 || vented->coupled->screening ||
+        (current.iteration && !vented->coupled->stationary_contact) || force || physical_walls || vessel_thermal ||
+        d->turbulence || thermal_batch || has_qbmm || !current.fourier_thermal_stages.empty() ||
+        accepted.thermodynamic_pressure != vented->ambient_pressure ||
+        guess.thermodynamic_pressure != vented->ambient_pressure ||
+        trial.thermodynamic_pressure != vented->ambient_pressure ||
+        momentum.occupancy >
+            std::min(8. * std::numeric_limits<double>::epsilon(), d->options.volume_relative_tolerance))
+        return false;
+
+    // No threshold applies to a prescribed rate, source or sweep.
+    // Extensive zero-transport rows should reproduce their stocks exactly.
+    const auto zero = [](const auto& values)
+    { return std::ranges::all_of(values, [](const auto& value) { return value == 0.; }); };
+    const auto no_source = [&](const auto& packet)
+    {
+        return packet.momentum == Vector{} && zero(packet.internal_energy) && zero(packet.population_number_changes) &&
+               std::ranges::all_of(packet.species_moles, zero) &&
+               (!packet.impulse_parts ||
+                   (packet.impulse_parts->body == Vector{} && packet.impulse_parts->other == Vector{}));
+    };
+    const auto empty_packet = [&](const EqmomSolverPacket& packet)
+    {
+        return packet.mass_kg == 0. && packet.material_volume_m3 == 0. && packet.internal_energy_J == 0. &&
+               zero(packet.momentum) && zero(packet.drift_momentum) && zero(packet.moments.moments) &&
+               zero(packet.species_moles);
+    };
+    const auto no_face_transfer = [&](const auto& face)
+    {
+        return face.carrier_volume_flux == 0. && face.mesh_volume_flux == 0. && face.forward_mass_flux == 0. &&
+               face.backward_mass_flux == 0. && face.drift_momentum_flux == Vector{} && face.slip_volume_flux == 0. &&
+               zero(face.relative_phase_volume_flux) && face.material_volume_flux == 0. &&
+               std::ranges::all_of(face.eqmom_flux,
+                   [&](const auto& family)
+                   {
+                       return !family || (family->slip_volume_flux == 0. && family->material_volume_flux == 0. &&
+                                             empty_packet(family->forward) && empty_packet(family->backward));
+                   });
+    };
+    // The caloric solve may round an unchanged extensive energy
+    // differently when it re-evaluates the same pressure and temperature.
+    const auto unchanged_phase = [](const auto& before, const auto& after)
+    {
+        return before.moles == after.moles && before.temperature == after.temperature &&
+               before.absolute_pressure == after.absolute_pressure &&
+               std::abs(before.internal_energy - after.internal_energy) <=
+                   8. * std::numeric_limits<double>::epsilon() * std::abs(before.internal_energy);
+    };
+    const auto at_rest = [](const CellState& cell)
+    {
+        return stationary_phase_velocities(cell) && std::ranges::all_of(cell.eqmom_kinetic_drift_momentum,
+                                                        [](const auto& drift) { return !drift || *drift == Vector{}; });
+    };
+    // Every internal join has a receipt, including when no bubble crosses.
+    // Check both directions since opposite crossings can have zero net count.
+    const auto no_crossing = [&](const EqmomInterfaceReceipt& join)
+    {
+        return join.forward_count == 0. && join.backward_count == 0. && join.net_count == 0. &&
+               zero(join.scaled_moments) && zero(join.left_incidence) && zero(join.right_incidence);
+    };
+    if (!std::ranges::all_of(last_eqmom_source_energy, zero) ||
+        last_transport.old_control_volumes != last_transport.new_control_volumes ||
+        !std::ranges::all_of(sources, no_source) || !std::ranges::all_of(gross_events, zero) ||
+        !std::ranges::all_of(last_phase_transport, no_face_transfer))
+        return false;
+    for (size_t c = 0; c < nc; ++c)
+    {
+        const auto& old = accepted.cells[c];
+        const auto& now = trial.cells[c];
+        const auto& prior = guess.cells[c];
+        if (old.mechanical_pressure != 0. || prior.mechanical_pressure != 0. || now.mechanical_pressure != 0. ||
+            !at_rest(prior) || !at_rest(old) || !at_rest(now) || current.adv_volumes[c] != snapshot.volumes[c] ||
+            prior.phase_numbers != old.phase_numbers || now.phase_numbers != old.phase_numbers ||
+            prior.eqmom_shape != old.eqmom_shape || now.eqmom_shape != old.eqmom_shape)
+            return false;
+        for (size_t a = 0; a < np; ++a)
+        {
+            // Opposing events can leave the net moments unchanged.
+            if (eqmom_sources && eqmom_sources->cells[c][a])
+                for (const auto& record : eqmom_sources->cells[c][a]->replay)
+                    if (!record || record->coalescence_count != 0. || record->breakup_count != 0. ||
+                        !record->allocations.empty() || record->dissolved_film || record->beta_reduction ||
+                        !zero(record->signed_moment_change.moments) ||
+                        !std::ranges::all_of(record->crossings, no_crossing))
+                        return false;
+            const auto& phase = old.phases[a];
+            const auto& advected = last_transport.cells[c].phases[a];
+            if (advected.moles != phase.moles || advected.internal_energy != phase.internal_energy ||
+                advected.population_number != old.phase_numbers[a] || advected.eqmom_shape != old.eqmom_shape[a] ||
+                !unchanged_phase(phase, prior.phases[a]) || !unchanged_phase(phase, now.phases[a]))
+                return false;
+        }
+    }
+    return true;
+}
+
 void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
     const CorrectorState& current, PressureClosure& closure, MomentumState& momentum)
 {
@@ -347,6 +447,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
     // A newly produced population can disappear again at the very next
     // pressure iterate. Latch the response across switches on every rank.
     auto* coupled = vented ? vented->coupled : nullptr;
+    bool moving_sample = current.moving_sample;
     const bool predict = coupled && has_eqmom;
     if (coupled)
         coupled->predict = predict;
@@ -486,13 +587,15 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                 for (const auto& phase : trial.cells[c].phases)
                     mass += phase_mass(phase);
                 d->rho.set_owned_value(cell, mass / volume);
-                eqmom_native_detail::recover_drift(d->options, trial.cells[c], volume);
+                moving_sample |= eqmom_native_detail::recover_drift(d->options, trial.cells[c], volume);
                 if (kinetic)
                     qbmm_native_law_detail::evaluate_kinetic_closure(d->options, mesh, trial.cells[c], volume,
                         thermal[c].volumes, qbmm_native_law_detail::kinetic_location(mesh, cell));
                 qbmm_native_law_detail::validate_transport_gates(
                     d->options, trial.cells[c], last_transport.new_control_volumes[c], dt, thermal[c].volumes);
             }
+            if (predict)
+                coupled->stationary_contact = !moving_sample && unforced_stationary_contact(current, momentum);
         });
 
     update_viscosity(closure);

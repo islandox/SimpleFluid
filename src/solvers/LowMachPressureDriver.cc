@@ -13,10 +13,12 @@
 #include "solvers/details/LowMachPressurePredictor.hh"
 #include "solvers/details/LowMachVentedSurface.hh"
 #include "utils/CompensatedSum.hh"
+#include "utils/details/FloatingPointMode.hh"
 #include <Teuchos_Array.hpp>
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -839,7 +841,10 @@ LowMachPressureDriver::Result LowMachPressureDriver::Implementation::project(con
     const double volume_defect = closed.vented ? closed.residuals.global_compatibility_residual : 0.;
     std::vector<double> gauge_coupling, gauge_row;
     std::vector<Diagonal> slots;
-    std::array<int, 2> local_flags{}, global_flags{};
+    // Nonzero compatible RHS, distributed cap support, and any
+    // disqualification of the stationary zero increment.
+    std::array<int, 3> local_flags{}, global_flags{};
+    local_flags[2] = !step || !step->stationary_contact || SimpleFluid::detail::floating_point_mode() != FE_TONEAREST;
     const auto gauged = [&](GO row) { return (closed.vented || !closed.reactive) && row == closed.gauge; };
     solver.notify_operator_values_changed();
     if (closed.corrected)
@@ -854,6 +859,17 @@ LowMachPressureDriver::Result LowMachPressureDriver::Implementation::project(con
     collective_detail::collective_local_validation(grid, "Low-Mach pressure right-hand side",
         [&]
         {
+            if (!local_flags[2])
+            {
+                const auto p = state.mechanical_pressure.owned_read_view();
+                const auto u = state.velocity.owned_read_view();
+                const auto flux = input.predictor_carrier_flux.owned_read_view();
+                for (size_t f = 0; f < grid.num_owned_faces(); ++f)
+                    local_flags[2] |= flux(f, 0) != 0.;
+                for (size_t c = 0; c < nc; ++c)
+                    local_flags[2] |= p(c, 0) != 0. || u(c, 0) != 0. || u(c, 1) != 0. || u(c, 2) != 0. ||
+                                      !(step->intervals[c].lower < 0. && step->intervals[c].upper > 0.);
+            }
             auto rhs_values = pressure_rhs.getLocalViewHost(Tpetra::Access::OverwriteAll);
             for (size_t c = 0; c < nc; ++c)
             {
@@ -877,7 +893,7 @@ LowMachPressureDriver::Result LowMachPressureDriver::Implementation::project(con
     // Also agree on the cap layout for a dry branch that can reactivate
     // during Newton refinement. Every owner must choose the same width.
     if (closed.vented && (closed.reactive || step))
-        Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 2, local_flags.data(), global_flags.data());
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, int(local_flags.size()), local_flags.data(), global_flags.data());
     std::optional<Equation::Candidate> refined;
     const bool bordered = closed.reactive && global_flags[0] != 0;
     if (!uniform && (bordered || step))
@@ -885,7 +901,32 @@ LowMachPressureDriver::Result LowMachPressureDriver::Implementation::project(con
             grid, options, "Pressure linear batch width", "Pressure linear batch policy");
     Border border{
         closed, matrix, pressure_rhs, gauge_coupling, gauge_row, slots, options, volume_defect, global_flags[1] == 0};
-    if (bordered)
+    // A roundoff-level volume mismatch can advect a trace population
+    // into a vacant neighbor. Try the stationary initial guess only when
+    // every rank has an unforced contact and the full residual passes.
+    const auto stationary =
+        step && uniform && !global_flags[2]
+            ? vented_detail::stationary_pressure_norm(comm, closed.continuity_rhs, closed.volume_weights, volume_defect,
+                  closed.continuity_limit,
+                  std::max(options.absolute_tolerance, options.tolerance * result.linear_rhs_norm_floor))
+            : std::nullopt;
+    if (step && !stationary)
+        step->stationary_contact = false;
+    if (stationary)
+    {
+        closed.residuals.vented_volume_rate_defect = volume_defect;
+        result.linear.converged = true;
+        result.linear.rhs_norm = *stationary;
+        const double scale = std::max(*stationary, result.linear_rhs_norm_floor);
+        result.linear.achieved_tolerance = scale > 0. ? *stationary / scale : *stationary;
+        collective_detail::collective_local_validation(grid, "Stationary pressure initial guess",
+            [&]
+            {
+                result.linear.column_statistics.push_back(
+                    {true, true, result.linear.achieved_tolerance, *stationary, *stationary});
+            });
+    }
+    else if (bordered)
     {
         bool solved;
         {
