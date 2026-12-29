@@ -267,6 +267,19 @@ TEST(LowMachALEConservationTest, MovingCounterflowKeepsNonunitDonorsAndSeparates
             trial.diagnostics().internal_energy_roundoff_bound +
                 64 * std::numeric_limits<double>::epsilon() * trial.diagnostics().caloric_energy_scale);
         EXPECT_NEAR(sum(*mesh, new_number), sum(*mesh, old_number), 1e-9);
+
+        // Reverse the sweep and change the transient coefficient. A fresh
+        // driver sees no counterflow rates or row slots from the first solve.
+        const auto reversed = flow.preview_ale(.0005, motion, .999995);
+        Flow fresh(mesh, {liquid, gas}, controls);
+        fresh.initialize(initial);
+        const auto reference = fresh.preview_ale(.0005, motion, .999995);
+        EXPECT_TRUE(std::ranges::equal(reversed.owned_volume_flux(), reference.owned_volume_flux()));
+        for (size_t c = 0; c < accepted.cells.size(); ++c)
+        {
+            EXPECT_EQ(reversed.state().cells[c].velocity, reference.state().cells[c].velocity);
+            EXPECT_EQ(reversed.state().cells[c].mechanical_pressure, reference.state().cells[c].mechanical_pressure);
+        }
     }
 }
 

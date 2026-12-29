@@ -47,6 +47,14 @@ numerical preconditioner on refresh. The next projection rebuilds the
 mobility coefficients and numerical solver factors while reusing
 compatible storage and the map-bound MueLu configuration.
 
+The momentum solver retains a two-point graph across correctors for
+explicit wall corrections and for the inviscid laminar ALE path.
+Reuse requires agreement on map identity and layout. Each component
+replaces all coefficients, applies the current counterflow and starts
+with an invalidated numeric setup. Only a completed velocity solve
+returns the graph to the workspace. Other stencils remain local to a
+single momentum advance.
+
 Each unbound carrier group can retain its upwind matrix graph and RHS
 storage. All interior neighbors occur in this zero-diffusion graph even
 when the local rate vanishes or reverses. A change in layout, maps or

@@ -90,6 +90,16 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
     const LinearSolverOptions& linear, const FVM::MeshBoundaryCache<Pack, MeshType>* boundary_dynamic_viscosity,
     bool diffusion_correction_in_force)
 {
+    return solve_components(
+        equation, input, velocity, linear, boundary_dynamic_viscosity, diffusion_correction_in_force, nullptr, 0);
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::solve_components(const equation_type& equation,
+    const StepInputs& input, velocity_field_type& velocity, const LinearSolverOptions& linear,
+    const FVM::MeshBoundaryCache<Pack, MeshType>* boundary_dynamic_viscosity, bool diffusion_correction_in_force,
+    TwoPointGraph* retained, std::uint64_t layout)
+{
     using scalar_type = typename Pack::scalar_type;
     using Factory = FVM::TransportSystemFactory<Pack, MeshType>;
 
@@ -108,8 +118,11 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
     // implicit diffusion an axis-dependent boundary can change its stencil.
     const bool common_graph =
         input.treatment == FVM::NonOrthogonalTreatment::Explicit || (!input.boundary && !input.boundary_value);
+    const bool compatible = retained && !retained->matrix.is_null() && retained->layout == layout &&
+                            retained->matrix->getRowMap().get() == d_mesh->owned_cell_map().get() &&
+                            retained->matrix->getColMap().get() == d_mesh->overlap_cell_map().get();
     const auto controls = collective_detail::linear_controls(
-        linear, linear.absolute_tolerance, linear.max_batch_width, linear.multi_rhs_policy, common_graph);
+        linear, linear.absolute_tolerance, linear.max_batch_width, linear.multi_rhs_policy, common_graph, compatible);
     const bool uniform = collective_detail::uniform_controls(*d_mesh->owned_cell_map()->getComm(), controls);
     if (!uniform)
     {
@@ -123,8 +136,15 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
     // A boundary callback may be absent on an empty owner. Fall back
     // collectively whenever ranks differ on graph eligibility.
     const bool reuse = uniform && common_graph;
-    Teuchos::RCP<typename Pack::matrix_type> matrix;
-    FVM::detail::StoredTransportSymbolicPlan<Pack> plan;
+    // Move the plan out for the entire solve. An interrupted assembly
+    // or counterflow update must never be reused by a retry.
+    TwoPointGraph graph;
+    if (retained)
+    {
+        if (reuse && compatible)
+            graph = std::move(*retained);
+        *retained = {};
+    }
     LinearSolveSummary summary;
     for (size_t axis = 0; axis < 3; ++axis)
     {
@@ -136,17 +156,17 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
         if (diffusion_correction_in_force)
             component.options.correction.lagged_field = nullptr;
         d_component.owned_data().update(scalar_type{1}, component.terms.history.old_values.owned_data(), scalar_type{});
-        // The graph lives for this step only. Each component gets a new
-        // right-hand side, current coefficients and its own numeric setup.
+        // Every component gets a new right-hand side, current
+        // coefficients and its own numeric setup.
         d_solver.notify_operator_values_changed();
         auto system = Factory::assemble(std::move(component.terms), std::move(component.boundary), component.options,
-            {.cached_matrix = matrix,
+            {.cached_matrix = graph.matrix,
                 .geometry_cache = &d_geometry,
                 .ale = component.ale,
-                .symbolic_plan = reuse ? &plan : nullptr,
+                .symbolic_plan = reuse ? &graph.plan : nullptr,
                 .cached_rhs = d_rhs});
         if (reuse)
-            matrix = system.matrix;
+            graph.matrix = system.matrix;
         if (component.bidirectional_mass_flux)
             assemble_counterflow(*system.matrix, *component.bidirectional_mass_flux);
 
@@ -174,6 +194,11 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
     d_candidate.sync_ghosts();
     velocity.owned_data().update(scalar_type{1}, d_candidate.owned_data(), scalar_type{});
     velocity.overlap_data().update(scalar_type{1}, d_candidate.overlap_data(), scalar_type{});
+    if (retained && reuse)
+    {
+        graph.layout = layout;
+        *retained = std::move(graph);
+    }
     return summary;
 }
 } // namespace SimpleFluid

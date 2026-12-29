@@ -227,6 +227,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     std::vector<CarrierAssembly> carrier_assemblies;
     VariableDensityMomentumEquation<Pack, Mesh> momentum;
     VariableDensityMomentumDriver<Pack, Mesh> momentum_driver;
+    VariableDensityMomentumDriver<Pack, Mesh>::TwoPointGraph momentum_graph;
     std::optional<LowMachPressureEquation> pressure, trial_pressure;
     const LowMachPressureEquation& frame_pressure() const noexcept
     {

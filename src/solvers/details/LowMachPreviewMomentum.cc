@@ -713,7 +713,11 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::solve_momentum(Moment
     } force_inputs{momentum, std::nullopt};
     auto* timing = height_timing_detail::current;
     linear_timing_detail::Scope linear_work(timing ? &timing->momentum : nullptr);
-    result.momentum_linear = d->momentum_driver.advance_with_boundary_viscosity(d->momentum,
+    // Physical walls use explicit corrections. Laminar slip-wall ALE
+    // has already required zero viscosity. Both graphs include every
+    // interior neighbor and the diagonal for either flux direction.
+    const bool two_point = physical_walls || (ale && !d->turbulence);
+    result.momentum_linear = d->momentum_driver.solve_components(d->momentum,
         {.old_velocity = d->old_u,
             .old_density = d->old_rho,
             .density = d->rho,
@@ -740,7 +744,8 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::solve_momentum(Moment
             .treatment = physical_walls ? FVM::NonOrthogonalTreatment::Explicit : FVM::NonOrthogonalTreatment::Implicit,
             .ale = ale,
             .bidirectional_mass_flux = momentum.bidirectional ? &*momentum.bidirectional : nullptr},
-        d->u, d->momentum_linear, wall_molecular_mu, wall_momentum && wall_momentum->has_deferred_diffusion());
+        d->u, d->momentum_linear, wall_molecular_mu, wall_momentum && wall_momentum->has_deferred_diffusion(),
+        two_point ? &d->momentum_graph : nullptr, mesh.topology().layout_generation());
     if (wall_momentum)
         wall_ledger = wall_momentum->wall_ledger(d->u, d->mu, dt, wall_molecular_mu);
 

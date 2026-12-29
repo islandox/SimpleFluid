@@ -7,6 +7,7 @@
 #include "equations/VariableDensityMomentumEquation.hh"
 #include "solvers/BelosLinearSolver.hh"
 #include "utils/export_helper.hh"
+#include <cstdint>
 
 namespace SimpleFluid
 {
@@ -39,6 +40,19 @@ public:
 
 private:
     friend class Reacting::LowMachMixtureSolver;
+
+    // The owning solver may retain the graph only if the sparsity is
+    // two-point for every call using this workspace.
+    struct SIMPLEFLUID_SOLVERS_LOCAL TwoPointGraph
+    {
+        Teuchos::RCP<typename Pack::matrix_type> matrix;
+        FVM::detail::StoredTransportSymbolicPlan<Pack> plan;
+        std::uint64_t layout = 0;
+    };
+    SIMPLEFLUID_SOLVERS_LOCAL LinearSolveSummary solve_components(const equation_type& equation,
+        const StepInputs& input, velocity_field_type& velocity, const LinearSolverOptions& linear,
+        const FVM::MeshBoundaryCache<Pack, MeshType>* boundary_dynamic_viscosity, bool diffusion_correction_in_force,
+        TwoPointGraph* retained, std::uint64_t layout);
 
     SIMPLEFLUID_LOCAL void assemble_counterflow(
         typename Pack::matrix_type& matrix, const typename equation_type::face_field_type& counterflow) const;
