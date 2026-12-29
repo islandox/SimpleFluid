@@ -3,6 +3,7 @@
 #include "MoM/QbmmPopulationSchema.hh"
 #include "MoM/details/QbmmCapillaryGasSamples.hh"
 #include "utils/CompensatedSum.hh"
+#include "utils/details/FloatingPointMode.hh"
 
 #include <algorithm>
 #include <cfenv>
@@ -172,12 +173,31 @@ PressureSample sample_gas_pressure(const MixtureThermodynamics& gas, std::span<c
     return make_pressure_sample(std::move(point), mass, q, carrier_pressure, sigma);
 }
 
+PressureSample sample_prepared_gas_pressure(const MixtureThermodynamics& gas, std::span<const double> fractions,
+    double mass, double temperature, double q, double carrier_pressure, double sigma,
+    CapillaryPressurePoints& workspace)
+{
+    namespace mixture = mixture_thermodynamics_detail;
+    mixture::validate_input(temperature, q, fractions, gas.bounds(), gas.catalog().species().size());
+    if (!workspace.prepared)
+        workspace.prepared.emplace(
+            gas.catalog(), workspace.ideal.caloric, workspace.ideal.gas_constant, temperature, fractions);
+    auto point = workspace.prepared->evaluate(q);
+    mixture::validate_scalars(point, temperature, q, gas.kind(), gas.enthalpy_pressure_dependence());
+    // Verify each trial even though only the resolved node needs the vector.
+    for (const double fraction : fractions)
+        mixture::validate_fugacity(fraction, fraction * q);
+    return make_pressure_sample(std::move(point), mass, q, carrier_pressure, sigma);
+}
+
 PressureSample solve_pressure(const MixtureThermodynamics& gas, std::span<const double> fractions, double mass,
     double temperature, double carrier_pressure, double sigma, CaloricPressureInterval interval,
     std::optional<double> pressure_seed, CapillaryPressurePoints* cache = nullptr, int* rounding = nullptr)
 {
     const auto evaluate = [&](double q, CapillaryPressurePoints::Entry* entry)
     {
+        if (cache && (!entry || (entry->pressure != 0 && entry->pressure != q)))
+            return sample_prepared_gas_pressure(gas, fractions, mass, temperature, q, carrier_pressure, sigma, *cache);
         return sample_gas_pressure(gas, fractions, mass, temperature, q, carrier_pressure, sigma, entry, rounding);
     };
 
@@ -342,10 +362,12 @@ QbmmCapillaryNodeState solve_node(const MixtureThermodynamics& gas, std::span<co
     validate_mole_fractions(gas, mole_fractions);
     const auto interval = pressure_interval(gas, carrier_pressure_pa, branch);
     const auto tension = surface_tension.evaluate(temperature_K);
-    observe_rounding(rounding);
     // The tension callback has already run. Reuse only values evaluated in
-    // round-to-nearest, with no further supplied callbacks in this pressure solve.
-    if (cache && ((rounding && *rounding < 0) || std::fegetround() != FE_TONEAREST))
+    // the default arithmetic mode, with no further supplied callbacks in this pressure solve.
+    const int mode = cache || (rounding && *rounding >= 0) ? detail::floating_point_mode() : -1;
+    if (rounding && *rounding >= 0 && mode != *rounding)
+        *rounding = -1;
+    if (cache && ((rounding && *rounding < 0) || mode != FE_TONEAREST))
         cache = nullptr;
     if (tension.sigma_N_per_m == 0)
     {
@@ -356,6 +378,8 @@ QbmmCapillaryNodeState solve_node(const MixtureThermodynamics& gas, std::span<co
     }
     auto sample = solve_pressure(gas, mole_fractions, mass_kg, temperature_K, carrier_pressure_pa,
         tension.sigma_N_per_m, interval, branch.pressure_seed_pa, cache, cache ? nullptr : rounding);
+    if (cache && !sample.cached)
+        mixture_thermodynamics_detail::fill_ideal_fugacities(sample.point, sample.pressure, mole_fractions);
     return node_state(std::move(sample), mass_kg, count, carrier_pressure_pa, tension);
 }
 } // namespace
@@ -374,15 +398,15 @@ QbmmCapillaryNodeState solve_qbmm_capillary_node(const MixtureThermodynamics& ga
         basis, nullptr);
 }
 
-qbmm_capillary_detail::CapillaryGasSamples::CapillaryGasSamples(const MixtureThermodynamics& gas,
-    std::span<const double> fractions, double temperature, bool reuse_pressure_points)
+qbmm_capillary_detail::CapillaryGasSamples::CapillaryGasSamples(
+    const MixtureThermodynamics& gas, std::span<const double> fractions, double temperature, bool reuse_pressure_points)
     : d_gas(gas), d_fractions(fractions), d_temperature(temperature)
 {
     if (reuse_pressure_points)
     {
         const auto builtin = gas.builtin_ideal_gas_identity();
         if (builtin && !builtin->has_supplied_transport)
-            d_points.emplace();
+            d_points.emplace(*builtin);
     }
 }
 

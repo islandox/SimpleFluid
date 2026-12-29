@@ -357,9 +357,9 @@ Wire `evaluate_eqmom_thermal_replay` (`src/MoM/EqmomThermalReplay.hh`) into `Low
    - Use the returned `EqmomCapillaryEquilibriumState` for the common temperature, phase energies, total volume, and caloric susceptibility. The reported `compressibility_m3_per_Pa` is $-dV/dp_c$ along the equilibrium temperature solution. The pressure root closes $\sum_a W_a(p_c, T) = V_c^{n+1}$ and books $-p_c (W_a^{\mathrm{final}} - W_a^{\mathrm{adv}})$ per phase.
    - When `surface_tension` is null or identically zero, select the common-pressure equilibrium branch cleanly while retaining the same material/energy replay structure.
    - A canonical rule constructed locally for a native stock is reused
-     in its construction rounding mode. The inventory checks and the
-     temperature and pressure dependent branch admission still run.
-     Public frozen rules and an unknown or changed rounding mode use
+     under its construction arithmetic mode. The inventory checks and
+     the temperature- and pressure-dependent branch admission still run.
+     Public frozen rules and an unknown or changed arithmetic mode use
      full rule certification.
    - Within one pressure probe, replay borrows the immutable receipt stocks
      in chronological order. Only the last primary family's equilibrium

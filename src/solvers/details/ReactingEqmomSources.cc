@@ -9,8 +9,8 @@
 #include "solvers/details/LowMachQbmmConfiguration.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "utils/Require.hh"
+#include "utils/details/FloatingPointMode.hh"
 #include <algorithm>
-#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <exception>
@@ -494,10 +494,10 @@ RateState prepare_rate_state(
             };
             // Reuse the provider's exact frozen quadrature for both the rate state and its point inputs.
             const bool selected = source && source->phase == p;
-            const int rounding = std::fegetround();
+            const int rounding = detail::floating_point_mode();
             auto result = selected ? evaluate(source->predecessor, source->canonical_rule_rounding)
-                                   : evaluate(source_stock(
-                                         family, {*guess.phase_numbers.at(p), *guess.eqmom_shape.at(p)}, phase.moles),
+                                   : evaluate(source_stock(family,
+                                                  {*guess.phase_numbers.at(p), *guess.eqmom_shape.at(p)}, phase.moles),
                                          rounding);
             volumes[p] = result.total_volume_m3;
             phase.internal_energy = result.total_internal_energy_J;
@@ -630,7 +630,7 @@ EqmomEventBatch prepare_family(const Solver::Options& flow, const ReactingMixtur
         raw_change += -before.moles[s];
         require(raw_change.value() == 0., "An upstream raw material stage changed a sectional EQMOM phase.");
     }
-    const int rule_rounding = std::fegetround();
+    const int rule_rounding = detail::floating_point_mode();
     receipt.predecessor = source_stock(family, {*before.population_number, *before.eqmom_shape}, before.moles);
     receipt.dissolved_predecessor_moles = guess.phases[liquid].moles;
     if (const auto bulk = provider.bulk_gas_phase)

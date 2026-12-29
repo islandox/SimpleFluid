@@ -11,12 +11,12 @@
 #include "materials/PartialMolarEnthalpy.hh"
 #include "utils/CompensatedSum.hh"
 #include "utils/Require.hh"
+#include "utils/details/FloatingPointMode.hh"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cerrno>
-#include <cfenv>
 #include <cmath>
 #include <filesystem>
 #include <functional>
@@ -599,7 +599,7 @@ struct Anchor
     double pressure;
     const EqmomSubstepReplayRecord& record;
     std::size_t record_index;
-    mutable int rounding = std::fegetround();
+    mutable int rounding = detail::floating_point_mode();
 
     Anchor(const EqmomThermalReplayConfig& config, const EqmomCapillaryEquilibriumState& cell,
         std::span<const double> fractions, double pressure, const EqmomSubstepReplayRecord& record,
@@ -1133,7 +1133,7 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
         if (bound_phase)
         {
             require(bound_phase->enthalpy, "EQMOM ordinary material donor requires a partial-molar enthalpy law.");
-            const int rounding = diagnostics ? -1 : std::fegetround();
+            const int rounding = diagnostics ? -1 : detail::floating_point_mode();
             if (rounding < 0 || rounding != changes.donor_rounding || bound_phase != changes.last_donor)
             {
                 const auto& donor = anchor.cell.phases.at(bound_phase->phase_index);
@@ -1142,7 +1142,7 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
                     ordinary_enthalpy(config, *donor.thermodynamics, *bound_phase->enthalpy, composition.fractions,
                         composition.molar_mass, temperature, anchor.pressure, temperature_tangent, &anchor.rounding);
                 changes.last_donor = bound_phase;
-                changes.donor_rounding = rounding >= 0 && rounding == std::fegetround() ? rounding : -1;
+                changes.donor_rounding = rounding >= 0 && rounding == detail::floating_point_mode() ? rounding : -1;
             }
             const auto& h = changes.enthalpy;
             transfer = film_packet ? carried_energy(*film_packet, h.value, h.tangent)

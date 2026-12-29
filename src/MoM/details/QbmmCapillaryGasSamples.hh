@@ -4,25 +4,29 @@
 #pragma once
 
 #include "MoM/QbmmCapillaryThermodynamics.hh"
-
-#include <cfenv>
+#include "materials/details/IdealGasPressure.hh"
+#include "utils/details/FloatingPointMode.hh"
 
 namespace SimpleFluid::Reacting::qbmm_capillary_detail
 {
 // An unknown mode or any observed transition permanently disqualifies reuse.
 inline void observe_rounding(int* mode) noexcept
 {
-    if (mode && *mode >= 0 && std::fegetround() != *mode)
+    if (mode && *mode >= 0 && detail::floating_point_mode() != *mode)
         *mode = -1;
 }
 
-struct CapillaryPressurePoints
+struct SIMPLEFLUID_SOLVERS_LOCAL CapillaryPressurePoints
 {
     struct Entry
     {
         double pressure = 0;
         MixtureThermodynamicPoint point;
     };
+    explicit CapillaryPressurePoints(BuiltinIdealGasIdentity identity) : ideal(identity) {}
+
+    BuiltinIdealGasIdentity ideal;
+    std::optional<mixture_thermodynamics_detail::IdealGasCaloricPoint> prepared;
     Entry seed, lower, upper, midpoint;
 };
 

@@ -4,6 +4,7 @@
 #include "MoM/EqmomJoinTransfers.hh"
 #include "MoM/EqmomThermalReplay.hh"
 #include "MoM/details/EqmomThermalClosures.hh"
+#include "MoM/details/QbmmCapillaryGasSamples.hh"
 #include "equations/EqmomBubbleInteractions.hh"
 #include "solvers/LowMachEqmom.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
@@ -14,6 +15,7 @@
 #include "solvers/unitTests/CoupledRestartTestSupport.hh"
 #include "solvers/unitTests/EqmomNativeBeta1Fixtures.hh"
 #include "solvers/unitTests/LowMachEqmomNativeFixtures.hh"
+#include "utils/details/FloatingPointMode.hh"
 #include "utils/testing_environment.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -33,6 +35,10 @@
 #include <string>
 #include <variant>
 #include <vector>
+
+#if defined(__SSE__)
+#include <xmmintrin.h>
+#endif
 
 namespace SimpleFluid::Reacting
 {
@@ -2276,41 +2282,134 @@ TEST_F(LowMachEqmomNativeLoop, TwoSectionalFamiliesRetainTheirOwnCaloricScales)
     }
 }
 
+#if defined(__SSE__)
+TEST_F(LowMachEqmomNativeLoop, CapillaryPressureCacheObservesSubnormalControls)
+{
+    struct RestoreControls
+    {
+        int rounding = std::fegetround();
+        unsigned mxcsr = _mm_getcsr();
+        ~RestoreControls()
+        {
+            std::fesetround(rounding);
+            _mm_setcsr(mxcsr);
+        }
+    } restore;
+    ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+    constexpr unsigned ftz = 0x8000u, daz = 0x0040u;
+    const auto ieee_mode = _mm_getcsr() & ~(ftz | daz);
+    const auto catalog = std::make_shared<const SpeciesCatalog>(
+        std::vector<SpeciesDefinition>{{1, "carrier", 1., {{"A", 1.}}, {SpeciesPhase::Dispersed}},
+            {2, "trace", 1., {{"B", 1.}}, {SpeciesPhase::Dispersed}}});
+    constexpr double temperature = 2., pressure = 0x1p-40;
+    constexpr ThermodynamicBounds limits{1., 4., 0x1p-80, 0x1p-38};
+    const auto gas = make_ideal_gas_mixture(
+        catalog, {{2., temperature, 0.}, {2., temperature, 0.}}, limits, EnergyConvention::IncludesFormationEnergy, 1.);
+    const std::array fractions{1., std::nextafter(0x1p-1000, 1.)};
+    const auto flat = make_constant_surface_tension_law(0.);
+    constexpr auto basis = QbmmCapillaryEnergyBasis::MechanicalGasInternalEnergy;
+
+    _mm_setcsr(ieee_mode);
+    qbmm_capillary_detail::CapillaryGasSamples warmed(*gas, fractions, temperature);
+    const auto curved = make_constant_surface_tension_law(pressure);
+    ASSERT_GT(warmed.solve(curved, .5, 1., pressure, {}, basis, nullptr).absolute_pressure_pa, pressure);
+    // The new upper bound misses the warmed upper slot. It is an uncached
+    // positive-tension pressure trial and its trace fugacity rounds to zero.
+    constexpr double clipped_carrier = 0x1p-78;
+    QbmmCapillaryBranchOptions clipped;
+    clipped.internal_pressure_interval = CaloricPressureInterval{clipped_carrier, 0x1p-76};
+    const auto expect_fugacity_rejection = [](auto evaluate)
+    {
+        try
+        {
+            (void) evaluate();
+            ADD_FAILURE() << "An unrepresentable trace fugacity was admitted.";
+        }
+        catch (const std::invalid_argument& error)
+        {
+            EXPECT_STREQ(error.what(), "Mixture fugacity is invalid.");
+        }
+    };
+    expect_fugacity_rejection([&]
+        { return solve_qbmm_capillary_node(*gas, fractions, curved, .5, 1., temperature, clipped_carrier, clipped); });
+    expect_fugacity_rejection([&] { return warmed.solve(curved, .5, 1., clipped_carrier, clipped, basis, nullptr); });
+
+    for (const auto control : {ftz, daz})
+    {
+        _mm_setcsr(ieee_mode);
+        qbmm_capillary_detail::CapillaryGasSamples samples(*gas, fractions, temperature);
+        const auto first = samples.solve(flat, .5, 1., pressure, {}, basis, nullptr);
+        ASSERT_EQ(first.point.fugacities.at(1), 0x1p-1040);
+
+        const SurfaceTensionLaw switch_mode("subnormal controls", 1, 1., 4., true,
+            [control](double)
+            {
+                _mm_setcsr(_mm_getcsr() | control);
+                return SurfaceTensionPoint{};
+            });
+        EXPECT_THROW((void) samples.solve(switch_mode, .5, 1., pressure, {}, basis, nullptr), std::invalid_argument);
+        EXPECT_EQ(std::fegetround(), FE_TONEAREST);
+    }
+}
+#endif
+
 TEST_F(LowMachEqmomNativeLoop, PreparedRuleRechecksAfterRoundingModeChanges)
 {
     struct RestoreRounding
     {
         int saved = std::fegetround();
-        ~RestoreRounding() { std::fesetround(saved); }
+#if defined(__SSE__)
+        unsigned mxcsr = _mm_getcsr();
+#endif
+        ~RestoreRounding()
+        {
+            std::fesetround(saved);
+#if defined(__SSE__)
+            _mm_setcsr(mxcsr);
+#endif
+        }
     } restore;
     ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
-    const auto catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
-        {1, "test gas", 1., {{"G", 1.}}, {SpeciesPhase::Dispersed}}});
+#if defined(__SSE__)
+    _mm_setcsr(_mm_getcsr() & ~0x8040u);
+#endif
+    const auto catalog = std::make_shared<const SpeciesCatalog>(
+        std::vector<SpeciesDefinition>{{1, "test gas", 1., {{"G", 1.}}, {SpeciesPhase::Dispersed}}});
     const auto gas = make_ideal_gas_mixture(catalog, {{2., initial_temperature, 0.}}, bounds);
-    const EqmomPopulationSchema schema(catalog, catalog->fingerprint(), family_name, roles[bubble_phase], 1.,
-        {{1, 1.}}, {beta(), gamma()}, EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum);
+    const EqmomPopulationSchema schema(catalog, catalog->fingerprint(), family_name, roles[bubble_phase], 1., {{1, 1.}},
+        {beta(), gamma()}, EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum);
     const auto law = make_constant_surface_tension_law(0.);
     constexpr double count = .25;
     const std::array moles{.125};
     const auto shape = eqmom_initialize_monodisperse(schema, count, moles);
     const auto moments = eqmom_unpack_moments(schema, count, moles, shape);
     auto rule = build_eqmom_quadrature(schema, moments, invert_eqmom_moments(schema, moments));
+    const int construction_mode = detail::floating_point_mode();
     const EqmomFrozenThermalStock stock{count, moles, moments, rule};
     ASSERT_FALSE(rule.points.empty());
 
     ASSERT_EQ(std::fesetround(FE_UPWARD), 0);
     const auto sample = [&]
     {
-        return eqmom_thermal_detail::sample_eqmom_capillary_family(schema, stock, *gas, law,
-            initial_temperature, initial_pressure, {}, {}, QbmmCapillaryEnergyBasis::MechanicalGasInternalEnergy,
-            FE_TONEAREST);
+        return eqmom_thermal_detail::sample_eqmom_capillary_family(schema, stock, *gas, law, initial_temperature,
+            initial_pressure, {}, {}, QbmmCapillaryEnergyBasis::MechanicalGasInternalEnergy, construction_mode);
     };
-    const auto expected =
-        solve_eqmom_capillary_family(schema, count, moles, moments, rule, *gas, law, initial_temperature,
-            initial_pressure);
+    const auto expected = solve_eqmom_capillary_family(
+        schema, count, moles, moments, rule, *gas, law, initial_temperature, initial_pressure);
     EXPECT_EQ(sample().total_volume_m3, expected.total_volume_m3);
     rule.points.front().weight *= .5;
     EXPECT_THROW((void) sample(), std::invalid_argument);
+#if defined(__SSE__)
+    ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+    const unsigned mxcsr = _mm_getcsr();
+    for (const unsigned control : {0x8000u, 0x0040u})
+    {
+        _mm_setcsr(mxcsr | control);
+        EXPECT_EQ(std::fegetround(), FE_TONEAREST);
+        EXPECT_THROW((void) sample(), std::invalid_argument);
+    }
+    _mm_setcsr(mxcsr);
+#endif
 }
 
 TEST_F(LowMachEqmomNativeLoop, FinalGasViscositySurvivesARestoredRoundingMode)

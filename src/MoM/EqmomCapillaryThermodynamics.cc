@@ -6,10 +6,10 @@
 
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
+#include "utils/details/FloatingPointMode.hh"
 
 #include <algorithm>
 #include <array>
-#include <cfenv>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -37,14 +37,14 @@ bool nonnegative(double value)
 
 using CapillaryRangeError = EqmomCaloricRangeError;
 
-void validate_frozen_family(const EqmomPopulationSchema& schema, double number,
-    std::span<const double> species_moles, const EqmomExpandedMoments& moments, const EqmomQuadratureRule& rule,
-    const MixtureThermodynamics& gas, int canonical_rule_rounding)
+void validate_frozen_family(const EqmomPopulationSchema& schema, double number, std::span<const double> species_moles,
+    const EqmomExpandedMoments& moments, const EqmomQuadratureRule& rule, const MixtureThermodynamics& gas,
+    int canonical_rule_rounding)
 {
     if (gas.kind() != EOSKind::Gas || schema.catalog_fingerprint() != gas.catalog().fingerprint())
         throw std::invalid_argument("EQMOM capillary recovery requires a gas EOS with the population catalog.");
     (void) eqmom_pack_moments(schema, number, species_moles, moments);
-    if (canonical_rule_rounding >= 0 && std::fegetround() == canonical_rule_rounding)
+    if (canonical_rule_rounding >= 0 && detail::floating_point_mode() == canonical_rule_rounding)
         return;
     const auto expected = build_eqmom_quadrature(schema, moments, invert_eqmom_moments(schema, moments));
     // E2 records store the frozen points. Rebuild the certificate from the
@@ -173,9 +173,9 @@ void accumulate_geometry(EqmomCapillarySegmentState& state, std::span<const Eqmo
 
 EqmomCapillaryFamilyState evaluate_family(const EqmomPopulationSchema& schema, double number, double total_mass,
     const EqmomExpandedMoments& moments, const EqmomQuadratureRule& rule, const MixtureThermodynamics& gas,
-    std::span<const double> fractions, const SurfaceTensionLaw& law,
-    double temperature, double pressure, const QbmmCapillaryBranchOptions& branch, EqmomCapillaryDomainPolicy domain,
-    QbmmCapillaryEnergyBasis basis, int* rounding = nullptr)
+    std::span<const double> fractions, const SurfaceTensionLaw& law, double temperature, double pressure,
+    const QbmmCapillaryBranchOptions& branch, EqmomCapillaryDomainPolicy domain, QbmmCapillaryEnergyBasis basis,
+    int* rounding = nullptr)
 {
     EqmomCapillaryFamilyState result;
     result.energy_basis = basis;
@@ -372,9 +372,8 @@ struct EquilibriumTrial
 };
 
 EquilibriumTrial sample_equilibrium(const EqmomPopulationSchema& schema, const EqmomCapillaryEquilibriumInput& input,
-    double family_mass, std::span<const double> gas_fractions,
-    std::span<const PhaseComposition> compositions, double pressure, double temperature,
-    eqmom_thermal_detail::EquilibriumControls controls, int* rounding)
+    double family_mass, std::span<const double> gas_fractions, std::span<const PhaseComposition> compositions,
+    double pressure, double temperature, eqmom_thermal_detail::EquilibriumControls controls, int* rounding)
 {
     EquilibriumTrial trial;
     auto& result = trial.state;
@@ -636,21 +635,21 @@ EqmomCapillaryFamilyState eqmom_thermal_detail::sample_eqmom_capillary_family(co
     EqmomCapillaryDomainPolicy domain, QbmmCapillaryEnergyBasis basis, int canonical_rule_rounding)
 {
     validate_qbmm_capillary_energy_basis(basis);
-    validate_frozen_family(schema, stock.number, stock.species_moles, stock.moments, stock.rule, gas,
-        canonical_rule_rounding);
+    validate_frozen_family(
+        schema, stock.number, stock.species_moles, stock.moments, stock.rule, gas, canonical_rule_rounding);
     const double total_mass = schema.scaled_mass(stock.species_moles) * schema.mass_scale_kg();
     const auto fractions = stock.number > 0 ? mole_fractions(schema) : std::vector<double>{};
-    return evaluate_family(schema, stock.number, total_mass, stock.moments, stock.rule, gas, fractions,
-        surface_tension, temperature_K, carrier_pressure_pa, branch, domain, basis);
+    return evaluate_family(schema, stock.number, total_mass, stock.moments, stock.rule, gas, fractions, surface_tension,
+        temperature_K, carrier_pressure_pa, branch, domain, basis);
 }
 
 eqmom_thermal_detail::PreparedEqmomCapillaryFamily::PreparedEqmomCapillaryFamily(const EqmomPopulationSchema& schema,
     double number, std::span<const double> species_moles, const EqmomExpandedMoments& moments,
     const EqmomFamilyInversion& inversion, const MixtureThermodynamics& gas)
     : d_schema(schema), d_number(number), d_species_moles(species_moles), d_moments(moments),
-      d_rule(build_eqmom_quadrature(schema, moments, inversion)), d_gas(gas), d_rounding_mode(std::fegetround()),
-      d_total_mass(schema.scaled_mass(species_moles) * schema.mass_scale_kg()),
-      d_fractions(mole_fractions(schema))
+      d_rule(build_eqmom_quadrature(schema, moments, inversion)), d_gas(gas),
+      d_rounding_mode(detail::floating_point_mode()),
+      d_total_mass(schema.scaled_mass(species_moles) * schema.mass_scale_kg()), d_fractions(mole_fractions(schema))
 {
     (void) eqmom_pack_moments(schema, number, species_moles, moments);
 }
@@ -660,11 +659,11 @@ EqmomCapillaryFamilyState eqmom_thermal_detail::PreparedEqmomCapillaryFamily::ev
     EqmomCapillaryDomainPolicy domain) const
 {
     // A trial can call supplied laws. Certify the inventory again if the rounding mode changed.
-    if (d_rounding_mode < 0 || std::fegetround() != d_rounding_mode)
+    if (d_rounding_mode < 0 || detail::floating_point_mode() != d_rounding_mode)
         return solve_eqmom_capillary_family(d_schema, d_number, d_species_moles, d_moments, d_rule, d_gas, law,
             temperature_K, carrier_pressure_pa, branch, domain);
-    return evaluate_family(d_schema, d_number, d_total_mass, d_moments, d_rule, d_gas, d_fractions, law,
-        temperature_K, carrier_pressure_pa, branch, domain, QbmmCapillaryEnergyBasis::MechanicalGasInternalEnergy);
+    return evaluate_family(d_schema, d_number, d_total_mass, d_moments, d_rule, d_gas, d_fractions, law, temperature_K,
+        carrier_pressure_pa, branch, domain, QbmmCapillaryEnergyBasis::MechanicalGasInternalEnergy);
 }
 
 EqmomCapillaryEquilibriumState eqmom_thermal_detail::solve_eqmom_capillary_equilibrium(
@@ -736,8 +735,8 @@ EqmomCapillaryEquilibriumState eqmom_thermal_detail::solve_eqmom_capillary_equil
     auto result = solve_temperature(lower, upper, seed,
         [&](double temperature)
         {
-            return sample_equilibrium(schema, input, family_mass, gas_fractions, compositions,
-                carrier_pressure_pa, temperature, controls, rounding);
+            return sample_equilibrium(schema, input, family_mass, gas_fractions, compositions, carrier_pressure_pa,
+                temperature, controls, rounding);
         });
     result.dtemperature_dp_l = -result.dresidual_dp_l / result.dresidual_dT;
     result.compressibility_m3_per_Pa =

@@ -1,4 +1,5 @@
 #include "materials/MixtureThermodynamics.hh"
+#include "materials/details/IdealGasPressure.hh"
 #include "utils/Require.hh"
 
 #include <algorithm>
@@ -29,24 +30,11 @@ struct IdealGasEvaluator
 
     MixtureThermodynamicPoint operator()(double t, double p, std::span<const double> x) const
     {
-        double molecular_weight = 0, cv = 0, reference_e = 0, sensible_e = 0;
-        for (std::size_t i = 0; i < x.size(); ++i)
-        {
-            molecular_weight += x[i] * catalog->species()[i].molarMass;
-            cv += x[i] * caloric[i].molar_heat_capacity_v;
-            reference_e += x[i] * caloric[i].reference_internal_energy;
-            sensible_e += x[i] * (caloric[i].molar_heat_capacity_v * (t - caloric[i].reference_temperature));
-        }
-        const double e = reference_e + sensible_e;
-        const double h = reference_e + (sensible_e + gas_constant * t);
-        const double rho = p * molecular_weight / (gas_constant * t);
-        MixtureThermodynamicPoint result{
-            rho, e / molecular_weight, h / molecular_weight, cv / molecular_weight, 0, -rho / t, rho / p, {}, {}};
+        auto result =
+            mixture_thermodynamics_detail::IdealGasCaloricPoint(*catalog, caloric, gas_constant, t, x).evaluate(p);
         if (transport)
             std::tie(result.dynamic_viscosity, result.thermal_conductivity) = transport(t, p, x);
-        result.fugacities.reserve(x.size());
-        for (double fraction : x)
-            result.fugacities.push_back(fraction * p);
+        mixture_thermodynamics_detail::fill_ideal_fugacities(result, p, x);
         return result;
     }
 };
@@ -60,10 +48,6 @@ void validate_bounds(const ThermodynamicBounds& b)
         "Mixture EOS requires finite positive temperature/pressure validity intervals.");
 }
 
-bool close(double a, double b, double tolerance = 2e-10)
-{
-    return std::abs(a - b) <= tolerance * std::max({1.0, std::abs(a), std::abs(b)});
-}
 } // namespace
 
 MixtureThermodynamics::MixtureThermodynamics(std::shared_ptr<const SpeciesCatalog> catalog, ThermodynamicBounds bounds,
@@ -123,58 +107,16 @@ std::optional<BuiltinIdealGasIdentity> MixtureThermodynamics::builtin_ideal_gas_
 MixtureThermodynamicPoint MixtureThermodynamics::evaluate(
     double temperature, double pressure, std::span<const double> x) const
 {
-    require(finite(temperature) && finite(pressure) && temperature >= bounds_.minimum_temperature &&
-                temperature <= bounds_.maximum_temperature && pressure >= bounds_.minimum_pressure &&
-                pressure <= bounds_.maximum_pressure,
-        "Mixture EOS state is outside its declared T/P range.");
-    require(x.size() == catalog_->species().size(), "Mixture mole fractions do not match catalog.");
-    double sum = 0;
-    for (double value : x)
-    {
-        require(finite(value) && value >= 0 && value <= 1, "Mixture mole fraction is invalid.");
-        sum += value;
-    }
-    require(close(sum, 1.0, 2e-12), "Mixture mole fractions must sum to one.");
+    mixture_thermodynamics_detail::validate_input(temperature, pressure, x, bounds_, catalog_->species().size());
     auto point = evaluator_(temperature, pressure, x);
-    const std::array values{point.density, point.internal_energy, point.enthalpy, point.internal_energy_temperature,
-        point.internal_energy_pressure, point.density_temperature, point.density_pressure, point.dynamic_viscosity,
-        point.thermal_conductivity};
-    require(std::all_of(values.begin(), values.end(), finite) && point.density > 0 &&
-                point.internal_energy_temperature > 0 && point.density_pressure >= 0 &&
-                (kind_ == EOSKind::Liquid || point.density_pressure > 0) && point.dynamic_viscosity >= 0 &&
-                point.thermal_conductivity >= 0,
-        "Mixture EOS returned invalid density, caloric derivative, or compressibility.");
-    const double rho2 = point.density * point.density;
-    require(close(point.enthalpy, point.internal_energy + pressure / point.density, 2e-11),
-        "Mixture EOS violates h=e+p/rho.");
-    const double expected_ep = (temperature * point.density_temperature + pressure * point.density_pressure) / rho2;
-    require(close(point.internal_energy_pressure, expected_ep, 2e-11),
-        "Mixture EOS pressure/temperature derivatives violate the caloric identity.");
-    require(point.internal_energy_temperature - pressure * point.density_temperature / rho2 > 0,
-        "Mixture EOS has nonpositive isobaric heat capacity.");
-    if (point.density_pressure == 0)
-        require(kind_ == EOSKind::Liquid && point.density_temperature == 0 && point.internal_energy_pressure == 0,
-            "An incompressible liquid requires constant material volume and pressure-independent internal energy.");
-    else
-        require(point.internal_energy_temperature -
-                        point.internal_energy_pressure * point.density_temperature / point.density_pressure >
-                    0,
-            "Mixture EOS has nonpositive isochoric heat capacity.");
-    if (enthalpy_pressure_dependence_ == EnthalpyPressureDependence::PressureIndependent)
-    {
-        const double v = 1 / point.density, thermal = temperature * point.density_temperature / rho2;
-        require(
-            std::abs(v + thermal) <= 256 * std::numeric_limits<double>::epsilon() * (std::abs(v) + std::abs(thermal)),
-            "EOS contradicts its immutable pressure-independent enthalpy capability.");
-    }
+    mixture_thermodynamics_detail::validate_scalars(point, temperature, pressure, kind_, enthalpy_pressure_dependence_);
     if (chemical_potentials_)
         point.chemical_potentials = chemical_potentials_(temperature, pressure, x);
     if (!point.fugacities.empty())
     {
         require(point.fugacities.size() == x.size(), "Mixture fugacities do not match catalog.");
         for (std::size_t i = 0; i < x.size(); ++i)
-            require(finite(point.fugacities[i]) && point.fugacities[i] >= 0 && (x[i] == 0 || point.fugacities[i] > 0),
-                "Mixture fugacity is invalid.");
+            mixture_thermodynamics_detail::validate_fugacity(x[i], point.fugacities[i]);
     }
     if (!point.chemical_potentials.empty())
         require(point.chemical_potentials.size() == x.size() &&
