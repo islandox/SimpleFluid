@@ -161,6 +161,16 @@ std::shared_ptr<const MixtureThermodynamics> make_linear_compressible_mixture_li
                     q.dynamic_viscosity >= 0 && q.thermal_conductivity >= 0,
             "Liquid mixture supplied properties are invalid.");
         const double v0 = 1.0 / q.reference_density;
+        if (q.compressibility == 0.)
+        {
+            // Validation also requires zero expansion. Cancel the pressure
+            // work analytically so a small sensible energy survives h - pv.
+            require(v0 > 0 && finite(v0), "Linear liquid volume is outside its supplied validity domain.");
+            const double energy =
+                q.reference_internal_energy + q.isobaric_heat_capacity * (t - q.reference_temperature);
+            return MixtureThermodynamicPoint{q.reference_density, energy, energy + p / q.reference_density,
+                q.isobaric_heat_capacity, 0., 0., 0., {}, {}, q.dynamic_viscosity, q.thermal_conductivity};
+        }
         const double dp = p - q.reference_pressure;
         const double v = v0 * (1 + q.thermal_expansion * (t - q.reference_temperature) - q.compressibility * dp);
         require(v > 0 && finite(v), "Linear liquid volume is outside its supplied validity domain.");

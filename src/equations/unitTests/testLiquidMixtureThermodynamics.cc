@@ -59,6 +59,33 @@ TEST(LiquidMixtureThermodynamicsTest, ReferenceStateAndEnthalpyIdentityUseTheSup
         }
 }
 
+TEST(LiquidMixtureThermodynamicsTest, ConstantVolumePreservesSmallCaloricChangesAtEveryPressure)
+{
+    auto p = parameters();
+    p.thermal_expansion = p.compressibility = 0.;
+    for (const double reference : {0., 0x1p-50})
+    {
+        p.reference_internal_energy = reference;
+        const auto eos = make_liquid(p);
+        // These temperature offsets and energy increments are exact.
+        // The pressure work dwarfs the reference and must cancel analytically.
+        for (const double delta : {0., -0x1p-30, 0x1p-30})
+        {
+            const double energy = reference + 4000. * delta;
+            for (const double pressure :
+                {bounds.minimum_pressure, p.reference_pressure, 257000., bounds.maximum_pressure})
+            {
+                const auto state = eos->evaluate(p.reference_temperature + delta, pressure, composition);
+                EXPECT_EQ(state.internal_energy, energy);
+                EXPECT_EQ(state.internal_energy_pressure, 0.);
+                EXPECT_EQ(state.internal_energy_temperature, 4000.);
+                EXPECT_EQ(state.density, p.reference_density);
+                EXPECT_DOUBLE_EQ(state.enthalpy, energy + pressure / p.reference_density);
+            }
+        }
+    }
+}
+
 TEST(LiquidMixtureThermodynamicsTest, IndependentDerivativesSatisfyTheGibbsIdentities)
 {
     const auto p = parameters();
