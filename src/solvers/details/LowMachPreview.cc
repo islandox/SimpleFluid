@@ -273,27 +273,28 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_stat
     ns = d->eos.front()->catalog().species().size();
     if (physical_walls)
         wall_momentum.emplace(d->mesh, d->options.wall_momentum, ale, d->composite_skew);
-    d->publish_fields(accepted, false, ale ? ale->old_cell_volumes() : std::span<const double>{});
-    // These workspaces use the same owned and overlap maps. The accepted
-    // flux and both freshly published cell fields are already synchronized.
-    d->old_rho.owned_data().assign(d->rho.owned_data());
-    d->old_rho.overlap_data().assign(d->rho.overlap_data());
-    d->old_u.owned_data().assign(d->u.owned_data());
-    d->old_u.overlap_data().assign(d->u.overlap_data());
-    d->trial_flux.owned_data().assign(d->flux.owned_data());
-    // ALE transport imports all faces after imposing the current boundary sweep.
-    if (!ale)
-        d->trial_flux.overlap_data().assign(d->flux.overlap_data());
-
     auto* heights = vented ? vented->heights : nullptr;
     const bool warm = heights && heights->latest &&
                       heights->prepare(mesh, d->options, accepted, *vented, *ale, dt, force.value_or(Vector{}));
+    if (!warm)
+    {
+        d->publish_fields(accepted, false, ale ? ale->old_cell_volumes() : std::span<const double>{});
+        d->old_rho.owned_data().assign(d->rho.owned_data());
+        d->old_rho.overlap_data().assign(d->rho.overlap_data());
+        d->trial_flux.owned_data().assign(d->flux.owned_data());
+        // ALE supplies the exterior sweep and imports all rates before use.
+        if (!ale)
+            d->trial_flux.overlap_data().assign(d->flux.overlap_data());
+    }
+    d->old_u.owned_data().assign(d->published_u.owned_data());
+    d->old_u.overlap_data().assign(d->published_u.overlap_data());
     if (!warm && vented && vented->coupled)
         vented->coupled->reset_pressure_response();
     prepare_accepted_caloric_state(warm);
     std::vector<double> conductivity_guess;
     if (warm)
     {
+        d->old_rho.sync_ghosts();
         auto& prior = *heights->latest;
         history.temperature_resolution.seed_guess(std::move(prior.resolution));
         conductivity_guess = std::move(prior.lagged_conductivity);
@@ -325,6 +326,17 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_calo
         {
             if (warm)
             {
+                // The seed replaces all working cell fields and interior
+                // face rates. Prepare only the old density here, before
+                // the collective check that precedes its import.
+                const auto density = d->old_rho.owned_write_view();
+                for (size_t c = 0; c < nc; ++c)
+                {
+                    double mass = 0.;
+                    for (const auto& phase : accepted.cells[c].phases)
+                        mass += phase_mass(phase);
+                    density(c, 0) = mass / ale->old_cell_volumes()[c];
+                }
                 auto& prior = *vented->heights->latest;
                 history.thermodynamic_guess = {.cells = std::move(prior.cells),
                     .thermodynamic_pressure = prior.pressure,
