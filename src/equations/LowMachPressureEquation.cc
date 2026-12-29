@@ -87,6 +87,12 @@ double LowMachPressureEquation::Closure::FaceLaw::material_flux(double phi, bool
 LowMachPressureEquation::Closure LowMachPressureEquation::close(
     const Input& input, const Mode& mode, double tolerance) const
 {
+    const auto& mesh = *d->mesh;
+    collective_detail::require_uniform_value(mesh, input.time_step, "Low-Mach projection time step");
+    collective_detail::require_uniform_value(mesh, tolerance, "Low-Mach continuity tolerance");
+    collective_detail::require_uniform_value(mesh, 2 * int(mode.index()) + int(input.vented_cap.has_value()),
+        "Low-Mach pressure projection mode and vented cap");
+    collective_detail::require_uniform_value(mesh, int(input.cell_gradient), "Low-Mach cell pressure-gradient policy");
     return close_impl(input, mode, tolerance, nullptr);
 }
 
@@ -134,11 +140,6 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close_impl(
         },
         mode);
 
-    collective_detail::require_uniform_value(mesh, dt, "Low-Mach projection time step");
-    collective_detail::require_uniform_value(mesh, tolerance, "Low-Mach continuity tolerance");
-    collective_detail::require_uniform_value(
-        mesh, 2 * int(mode.index()) + int(vented.has_value()), "Low-Mach pressure projection mode and vented cap");
-    collective_detail::require_uniform_value(mesh, int(input.cell_gradient), "Low-Mach cell pressure-gradient policy");
     if (ale)
         ale->validate(mesh, dt); // Collective geometry seam, never inside a local callback fence.
 

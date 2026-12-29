@@ -1381,5 +1381,34 @@ TEST(LowMachPressureContractsTest, DivergentLinearControlsRejectIncludingAnEmpty
         fixture.reset_outputs();
         fixture.nonunit_oracle(fixture.project(fixture.linear()), .5);
     }
+    // The driver packs these controls with the linear policy. The
+    // standalone equation must also reject each mismatch independently.
+    const bool last = comm->getRank() == fixture.bad_rank;
+    for (int choice = 0; choice < 5; ++choice)
+    {
+        SCOPED_TRACE(choice);
+        Pressure::Input input{fixture.rho, 1., fixture.target, fixture.predictor};
+        double tolerance = 1.e-11;
+        if (last && choice == 0)
+            input.time_step = std::nextafter(input.time_step, 2.);
+        if (last && choice == 1)
+            tolerance = std::nextafter(tolerance, 1.);
+        if (last && choice == 2)
+            input.cell_gradient = Pressure::CellPressureGradient::Interior;
+        if (last && choice == 3)
+            input.vented_cap.emplace();
+        const Pressure::Mode mode = last && choice == 4
+                                        ? Pressure::Mode{Pressure::Closed{}}
+                                        : Pressure::Mode{Pressure::Material{fixture.chi, fixture.theta, fixture.slip}};
+        fixture.reset_outputs(true);
+        const auto saved = fixture.snapshot();
+        EXPECT_THROW((void) fixture.equation.close(input, mode, tolerance), std::invalid_argument);
+        EXPECT_THROW((void) fixture.driver.project(fixture.equation, input, mode,
+                         {fixture.corrected, fixture.mechanical, fixture.velocity}, fixture.linear(), tolerance),
+            std::invalid_argument);
+        fixture.unchanged(saved);
+    }
+    fixture.reset_outputs();
+    fixture.nonunit_oracle(fixture.project(fixture.linear()), .5);
 }
 } // namespace

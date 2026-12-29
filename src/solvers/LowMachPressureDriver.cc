@@ -821,15 +821,19 @@ LowMachPressureDriver::Result LowMachPressureDriver::Implementation::project(con
     const auto& comm = *map->getComm();
     // On disagreement preserve field-specific diagnostics. The bordered path
     // checks batch controls below. Belos checks them even for a single column.
-    const auto controls = collective_detail::linear_controls(
-        options, options.absolute_tolerance, options.max_batch_width, options.multi_rhs_policy);
+    // Agree the projection mode before any rank enters ALE validation.
+    // Standalone equation users retain their own collective checks.
+    const auto controls = collective_detail::linear_controls(options, options.absolute_tolerance,
+        options.max_batch_width, options.multi_rhs_policy, input.time_step, tolerance, mode.index(),
+        input.vented_cap.has_value(), input.cell_gradient);
     const bool uniform = collective_detail::uniform_controls(comm, controls);
     if (!uniform)
         collective_detail::require_uniform_linear_options(grid, options, "Pressure");
 
     // Each material pass overwrites every owned face, imports its own
     // halo and consumes the result before the next pass starts.
-    auto closed = equation.close_impl(input, mode, tolerance, &material_flux);
+    auto closed =
+        uniform ? equation.close_impl(input, mode, tolerance, &material_flux) : equation.close(input, mode, tolerance);
     const auto nc = grid.num_owned_cells();
     Teuchos::RCP<Pack::matrix_type> matrix;
     const double volume_defect = closed.vented ? closed.residuals.global_compatibility_residual : 0.;
