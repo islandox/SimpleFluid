@@ -59,7 +59,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL PressurePredictor
     template<class Solve>
     [[nodiscard]] Solution refine(const Teuchos::Comm<int>& comm, std::span<const double> first, Solve&& solve) const
     {
-        constexpr int limit = 8;
+        const int limit = tolerance == 0. ? 8 : 20;
         constexpr double infinity = std::numeric_limits<double>::infinity();
         Solution result;
         const auto scale = [&](size_t c) { return intervals.empty() ? 1. : intervals[c].volume; };
@@ -86,9 +86,11 @@ struct SIMPLEFLUID_SOLVERS_LOCAL PressurePredictor
         {
             Compression anchor, trial;
             double residual = 0., next_residual = 0.;
+            double point = 0., projected = 0.;
         };
         std::vector<Row> rows;
         std::vector<double> diagonal, shift, next;
+        std::array<double, 2> initial{}, start{};
         const auto allocation = SimpleFluid::detail::capture_local_failure(
             [&]
             {
@@ -100,62 +102,120 @@ struct SIMPLEFLUID_SOLVERS_LOCAL PressurePredictor
                 next.resize(n);
                 for (size_t c = 0; c < n; ++c)
                 {
-                    rows[c].anchor = gas_response(phases(c), fixed[c], 0.);
+                    rows[c].anchor = evaluate(c, 0.);
+                    if (!rows[c].anchor.valid || !std::isfinite(first[c]))
+                        initial[0] = infinity;
+                    else if (!intervals.empty())
+                    {
+                        const auto& bounds = intervals[c];
+                        if (first[c] <= bounds.lower || first[c] >= bounds.upper)
+                        {
+                            const double bound = first[c] < 0. ? bounds.lower : bounds.upper;
+                            initial[0] = std::max(initial[0], first[c] / bound);
+                        }
+                    }
                     if (!rhs.empty())
                         rows[c].residual = dt * std::fma(volume_defect, weights.empty() ? 0. : weights[c], -rhs[c]);
+                    initial[1] = std::max(initial[1], std::abs(rows[c].residual) / scale(c));
                 }
             });
         result.converged = false;
         if (SimpleFluid::detail::any_rank_failed(comm, allocation))
             return result;
         std::span<const double> candidate = first;
-        double merit = infinity;
-        for (;;)
+        // Start inside the tightest open interval and compare the first
+        // trial against the zero-increment residual. A short nonmonotone
+        // window lets different rows switch on successive Newton steps.
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 2, initial.data(), start.data());
+        double alpha = start[0] > 0. ? .99 / start[0] : 1.;
+        std::array<double, 4> merit;
+        merit.fill(start[1] > 0. ? start[1] : infinity);
+        while (alpha > 0.)
         {
-            double alpha = 1.;
             bool accepted = false;
-            for (int cut = 0; cut < 24; ++cut, alpha *= .5)
+            for (int cut = 0; cut < std::numeric_limits<double>::digits; ++cut, alpha *= .5)
             {
-                // A full linear solution has only the local Taylor remainder
-                // as nonlinear defect (up to the certified linear error).
-                // Along its chord the old residual also contributes (1-alpha)F.
-                std::array<double, 3> here{}, all{};
+                std::array<double, 6> here{}, all{};
                 for (size_t c = 0; c < rows.size(); ++c)
                 {
                     auto& row = rows[c];
-                    const double x = result.pressure[c];
-                    const double y = std::lerp(x, candidate[c], alpha);
-                    row.trial = evaluate(c, y);
-                    if (!row.trial.valid)
+                    const double y = std::lerp(result.pressure[c], candidate[c], alpha);
+                    // A single blocked row must not stall all the others at
+                    // a bound. Use its nearest interior tangent to choose
+                    // the next policy. Only an unprojected solve may finish.
+                    double z = y;
+                    if (!intervals.empty())
+                    {
+                        const auto& bounds = intervals[c];
+                        if (y <= bounds.lower || y >= bounds.upper)
+                        {
+                            z = std::nextafter(y < 0. ? bounds.lower : bounds.upper, 0.);
+                            here[3] = 1.;
+                        }
+                    }
+                    row.projected = z;
+                    row.trial = evaluate(c, z);
+                    if (!std::isfinite(y) || !row.trial.valid)
                     {
                         here[0] = infinity;
                         break;
                     }
-                    const double remainder = std::fma(-row.anchor.tangent, y - x, row.trial.change - row.anchor.change);
-                    row.next_residual = std::fma(1. - alpha, row.residual, remainder);
+                    // Along the chord, the linear face and border terms
+                    // leave (1-alpha)F plus the local Taylor remainder.
+                    // A projected row contributes the affine continuation
+                    // of its tangent for the merit calculation alone.
+                    const double x = row.point;
+                    const double dx = z - x;
+                    const bool adjacent = std::nextafter(x, z) == z;
+                    const double slope_change = row.trial.tangent - row.anchor.tangent;
+                    // At adjacent representable pressures with identical
+                    // tangents, integrate the common slope directly to
+                    // avoid subtracting two independently rounded volumes.
+                    const double remainder = adjacent && slope_change == 0. ? 0.
+                                                                            : std::fma(-row.anchor.tangent, dx,
+                                                                                  row.trial.change - row.anchor.change);
+                    row.next_residual = std::fma(1. - alpha, row.residual, std::fma(slope_change, y - z, remainder));
+                    if (!std::isfinite(row.next_residual))
+                    {
+                        here[0] = infinity;
+                        break;
+                    }
                     here[0] = std::max(here[0], std::abs(row.next_residual) / scale(c));
-                    here[1] = std::max(here[1], double(crossed(c, x, y)));
-                    // A constant tangent on the active interval is exact in
-                    // one solve. Smooth terms also require a resolved step.
-                    if (row.trial.tangent != row.anchor.tangent)
-                        here[2] = std::max(here[2], std::abs(y - x) * row.trial.tangent / scale(c));
+                    if (!adjacent && crossed(c, x, z))
+                        here[1] = 1.;
+                    if (slope_change != 0.)
+                        here[2] = std::max(here[2], std::abs(dx) * row.trial.tangent / scale(c));
+                    here[4] = std::max(here[4], std::abs(dx));
+                    here[5] = std::max(here[5], std::abs(z));
                 }
-                Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 3, here.data(), all.data());
-                if (!std::isfinite(all[0]) || (tolerance > 0. && all[0] > tolerance && all[0] >= merit))
+                Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 6, here.data(), all.data());
+                if (!std::isfinite(all[0]) ||
+                    (tolerance > 0. && all[0] > tolerance && all[0] >= std::ranges::max(merit)))
                     continue;
-                if (cut == 0 && all[1] == 0. && (tolerance == 0. || (all[0] <= tolerance && all[2] <= tolerance)))
+                // The pressure norm gives a scale even on rows where the
+                // local correction is almost zero. Always require the full
+                // volume test, including at an adjacent-ULP kink.
+                const bool small =
+                    all[2] <= tolerance || all[4] <= std::sqrt(std::numeric_limits<double>::epsilon()) * all[5];
+                if (alpha == 1. && all[1] == 0. && (tolerance == 0. || (all[0] <= tolerance && small)))
                 {
+                    if (all[3] != 0.)
+                        break;
                     result.converged = true;
                     result.solves = result.attempted;
-                    result.pressure.swap(next);
+                    if (result.solves > 1)
+                        result.pressure.swap(next);
+                    else
+                        result.pressure.clear();
                     return result;
                 }
-                merit = all[0];
+                merit[(result.attempted - 1) % merit.size()] = all[0];
                 for (size_t c = 0; c < rows.size(); ++c)
                 {
                     auto& row = rows[c];
-                    const double x = std::lerp(result.pressure[c], candidate[c], alpha);
-                    result.pressure[c] = x;
+                    result.pressure[c] = std::lerp(result.pressure[c], candidate[c], alpha);
+                    const double x = row.projected;
+                    row.point = x;
                     row.anchor = row.trial;
                     row.residual = row.next_residual;
                     diagonal[c] = row.anchor.tangent / dt;
@@ -191,6 +251,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL PressurePredictor
             Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &failed, &any);
             if (any)
                 break;
+            alpha = 1.;
             candidate = next;
         }
         result.pressure.clear();

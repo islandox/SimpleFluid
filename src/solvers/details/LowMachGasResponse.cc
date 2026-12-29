@@ -94,15 +94,35 @@ void GasHistory::observe_partition(const eqmom_native_detail::SourceReceipt* rec
                 }
         }
     }
-    if (repartitioned)
+    // Independent height trials choose their own substeps. Crossing
+    // from growth on newborns to an empty cell can change that choice
+    // every time. Keep the observed activation across fresh schedules,
+    // while still rejecting film secants between unlike partitions.
+    // Refining a retained schedule invalidates the bracket as before.
+    if (repartitioned && receipt->reused_substep_schedule)
     {
         on = off = {};
         active = film = 0.;
     }
 }
 
+namespace
+{
+double dissolved_mass(const eqmom_native_detail::SourceReceipt& receipt, const SpeciesCatalog& catalog)
+{
+    // The dissolved stock precedes the whole split, including leading collisions.
+    for (const auto& record : receipt.replay)
+        if (record->dissolved_film)
+        {
+            const auto s = catalog.index(record->dissolved_film->species);
+            return receipt.dissolved_predecessor_moles.at(s) * catalog.species()[s].molarMass;
+        }
+    return 0.;
+}
+} // namespace
+
 double GasHistory::sample(double p, double source, double mass, double volume, double fixed_compliance, bool producing,
-    const eqmom_native_detail::SourceReceipt* receipt, const SpeciesCatalog* catalog, double donor_share)
+    const eqmom_native_detail::SourceReceipt* receipt, const SpeciesCatalog* catalog)
 {
     const double previous = forming ? on.specific_volume : off.specific_volume;
     const double v = mass > 0. ? volume / mass : previous;
@@ -110,7 +130,7 @@ double GasHistory::sample(double p, double source, double mass, double volume, d
 
     // A reversal inside the bracket is useful. A new sample on the wrong
     // side of the opposite branch supersedes that stale boundary.
-    if (producing && p >= off.pressure)
+    if (producing ? p >= off.pressure : repartitioned)
     {
         off = {};
         film = 0.;
@@ -154,9 +174,7 @@ double GasHistory::sample(double p, double source, double mass, double volume, d
     }
     else if (catalog && mass > 0. && receipt->predecessor.population.number > 0.)
     {
-        // The dissolved stock precedes the entire split, even when collision
-        // records precede the first film exchange. At refined onset value the
-        // incremental mass without differencing pressure across partitions.
+        // Value the incremental mass without differencing pressure across partitions.
         double marginal = v;
         const double added = source - source_mass;
         if (repartitioned && !forming && added > 0.)
@@ -165,16 +183,9 @@ double GasHistory::sample(double p, double source, double mass, double volume, d
             if (mixed > v / 2. && mixed < v)
                 marginal = mixed;
         }
-        for (const auto& record : receipt->replay)
-            if (record->dissolved_film)
-            {
-                const auto s = catalog->index(record->dissolved_film->species);
-                const double donor = receipt->dissolved_predecessor_moles.at(s) * catalog->species()[s].molarMass;
-                const double seed = marginal * (donor / p) * donor_share;
-                if (std::isfinite(seed) && seed > 0.)
-                    active = seed;
-                break;
-            }
+        const double seed = marginal * (dissolved_mass(*receipt, *catalog) / p);
+        if (std::isfinite(seed) && seed > 0.)
+            active = seed;
     }
     prior = {p, source, v};
     // A plateau secant between distant forming observations can be
@@ -227,64 +238,144 @@ void GasHistory::fit(double p)
     hinge = {upper, film, offset, forming};
 }
 
+void SegmentResponse::observe(double p, double v, const SegmentTransfer& t, double seed)
+{
+    auto& h = births.hinge;
+    const bool on = t.birth_kg > 0.;
+    const bool switched = on != (births.source_mass > 0.);
+    const double volume = (t.birth_kg + t.film_kg) * v;
+    const double dp = p - previous_pressure;
+    const double resolution = std::sqrt(std::numeric_limits<double>::epsilon()) * std::max(p, previous_pressure);
+    const double previous = (h.c_on + film_compliance) * specific_volume;
+    // Reapply redistribution to the original rate, even when an opaque
+    // donor repeats beside a refreshed signed partial in another segment.
+    film_compliance = t.film_kg_per_pa ? -*t.film_kg_per_pa : raw_film;
+    if (previous_pressure == 0.)
+    {
+        h = {seed, seed, 0., on};
+        seeded = seed > 0.;
+    }
+    else if (switched || std::abs(dp) > resolution)
+    {
+        // The switch is a discrete observation. Distinct pressures can
+        // resolve its chord even below the same-branch secant cutoff.
+        const double chord = dp == 0. ? 0. : (previous_volume - volume) / dp;
+        // With no explicit partial the forming chord already includes
+        // the full film response. Only inactive pairs fit a separate tail.
+        const bool usable = std::isfinite(chord) && chord >= 0.;
+        if (!t.film_kg_per_pa && (switched || (on && usable)))
+            film_compliance = 0.;
+        const double film = std::max(0., film_compliance) * v;
+        // A zero film packet at both endpoints supplies no measured
+        // film change to subtract from the birth chord.
+        const double represented = t.film_kg == 0. && previous_film == 0. ? 0. : film;
+        if (switched)
+        {
+            // Across fresh partitions only the two endpoints are comparable.
+            // A compatible forming secant can locate an interior kink.
+            const double loss = std::max(0., chord - represented);
+            const double slope = !on && !births.repartitioned && !seeded ? std::max(loss, previous - film) : loss;
+            const double width = on ? -dp : dp;
+            const double distance = slope > 0. ? width * (loss / slope) : 0.;
+            h = width > 0. && std::isfinite(slope) ? GasHinge{slope / v, 0., on ? distance : distance - width, on}
+                                                   : GasHinge{seed, seed, 0., on};
+        }
+        else if (on)
+        {
+            // Fit total uptake, including changing donor counts on newborns.
+            // A reversed secant carries no information about a monotone law.
+            double slope = usable ? std::max(0., chord - represented) : std::max(0., previous - film);
+            // The dissolved estimate protects only the first approach.
+            // Later resolved secants, even on a birth plateau, stand alone.
+            if (seeded && dp > 0.)
+                slope = std::max(slope, .5 * previous - film);
+            const double offset = h.switch_delta - dp;
+            const bool bracket = h.c_on != h.c_off && offset > 0.;
+            // On a birth-only approach the inactive endpoint has zero
+            // volume. Differentiate the quadratic through the two forming
+            // points and that endpoint. The derivative is a convex blend
+            // of the two secants and tends to the local one as dp shrinks.
+            if (bracket && usable && dp > 0. && t.film_kg == 0. && previous_film == 0.)
+                slope = std::lerp(slope, volume / offset, dp / h.switch_delta);
+            h = {slope / v, bracket ? 0. : slope / v, bracket ? offset : 0., true};
+        }
+        else
+        {
+            // A new dry sample below the estimate disproves that onset.
+            // Tighten the bracket and weaken the return once per miss.
+            h.switch_delta -= dp;
+            if (h.switch_delta > 0.)
+            {
+                h.c_on *= .5;
+                h.switch_delta = 0.;
+            }
+            if (!t.film_kg_per_pa && !births.repartitioned && usable)
+                film_compliance = chord / v;
+        }
+        seeded = false;
+    }
+    raw_film = film_compliance;
+    births.source_mass = t.birth_kg;
+    previous_pressure = p;
+    previous_volume = volume;
+    previous_film = t.film_kg;
+    specific_volume = v;
+}
+
 void GasResponse::sample_segments(GasInventory anchor, std::span<const SegmentTransfer> transfers, double pressure,
     double fixed, const eqmom_native_detail::SourceReceipt* receipt, const SpeciesCatalog& catalog, bool track_births)
 {
     anchor.inherit_empty_temperature(inventory);
     inventory = std::move(anchor);
     const auto initial = inventory.evaluate(0.);
-    isothermal = initial.valid ? initial.tangent : 0.;
+    isothermal = initial.tangent;
+    valid = initial.valid && fixed >= 0. && std::isfinite(fixed);
+    observe_partition(receipt);
     segments.resize(inventory.segments.size());
+    const bool starting = track_births && !tracking_births;
+    tracking_births = track_births;
+    const bool aligned =
+        std::abs(inventory.pressure - pressure) <= std::sqrt(std::numeric_limits<double>::epsilon()) * pressure;
     double total_birth = 0.;
     for (const auto& t : transfers)
         total_birth += t.birth_kg;
     forming = total_birth > 0.;
     sampled_pressure = pressure;
+    double seed = 0.;
+    if (forming && track_births && receipt && receipt->predecessor.population.number > 0.)
+        seed = dissolved_mass(*receipt, catalog) / pressure;
     double positive = 0., negative = 0.;
     for (size_t r = 0; r < segments.size(); ++r)
     {
         auto& s = segments[r];
+        if (repartitioned && receipt->reused_substep_schedule)
+            s = {};
+        s.births.repartitioned = repartitioned;
         const SegmentTransfer t = transfers.empty() ? SegmentTransfer{} : transfers[r];
         if (t.birth_count > 0.)
             s.representative_mass = t.birth_kg / t.birth_count;
         else if (t.film_count > 0.)
             s.representative_mass = t.film_donor_kg / t.film_count;
         const auto v = inventory.specific(r, 0., s.representative_mass);
-        // Unit specific volume here fits a mass law. Never difference
-        // the compression of pre-existing bubbles into the birth slope.
-        if (track_births)
-        {
-            const double b = t.birth_kg;
-            const double fixed_mass = v.valid && v.volume > 0. ? fixed / v.volume : 0.;
-            if (b > 0. && receipt)
-                s.births.sample(pressure, b, b, b, fixed_mass, true, receipt, &catalog, b / total_birth);
-            else
-                s.births.update(pressure, b, b, b, fixed_mass, b > 0., receipt);
-        }
-        else
-            s.births.observe_partition(receipt);
-        auto& h = s.births.hinge;
+        if (t.film_kg_per_pa && !std::isfinite(*t.film_kg_per_pa))
+            valid = false;
         if (!v.valid)
         {
-            h = {};
-            s.film_compliance = 0.;
-            s.previous_pressure = 0.;
+            // A dry observation supplies a zero endpoint without an EOS.
+            s = {};
+            if (t.birth_kg == 0. && t.film_kg == 0.)
+                s.previous_pressure = pressure;
             continue;
         }
-        // An opaque law supplies no first-sweep derivative. Compare only
-        // like partitions and value the signed change on its own segment.
-        double rate = 0.;
-        const double dp = pressure - s.previous_pressure;
-        if (t.film_kg_per_pa)
-            rate = -*t.film_kg_per_pa;
-        else if (s.previous_pressure > 0. && !s.births.repartitioned &&
-                 std::abs(dp) >
-                     std::sqrt(std::numeric_limits<double>::epsilon()) * std::max(pressure, s.previous_pressure))
-            rate = (s.previous_film - t.film_kg) / dp;
-        s.previous_pressure = pressure;
-        s.previous_film = t.film_kg;
-        s.film_compliance = std::isfinite(rate) ? rate : 0.;
+        // Before screening, a nonzero film packet does not establish
+        // shutoff. A dry point can bracket first formation once the rate
+        // pressure and the carrier anchor refer to the same pressure.
+        if (starting && t.birth_kg > 0. && (s.previous_film != 0. || !aligned))
+            s.previous_pressure = 0.;
+        s.observe(pressure, v.volume, t, t.birth_kg > 0. ? seed * (t.birth_kg / total_birth) : 0.);
         const double contribution = s.film_compliance * v.volume;
+        if (!std::isfinite(contribution))
+            valid = false;
         if (contribution > 0.)
             positive += contribution;
         else
@@ -311,9 +402,17 @@ namespace
 {
 Compression inventory_change(std::span<const GasResponse> phases, double fixed, double dp)
 {
-    Compression result{fixed * dp, fixed};
+    if (!std::isfinite(fixed) || fixed < 0. || !std::isfinite(dp))
+        return {.valid = false};
     if (dp == 0.)
-        return result;
+        return {0., fixed};
+    // Separate the background before multiplying by dp. At large
+    // compression the frozen linear terms may dwarf the entire stock.
+    detail::CompensatedSum<double> background;
+    background += fixed;
+    for (const auto& phase : phases)
+        background += -phase.isothermal;
+    Compression result{background.value() * dp, background.value()};
     for (const auto& phase : phases)
     {
         if (phase.isothermal == 0.)
@@ -321,8 +420,8 @@ Compression inventory_change(std::span<const GasResponse> phases, double fixed, 
         const auto q = phase.inventory.evaluate(dp);
         if (!q.valid)
             return {.valid = false};
-        result.change += std::fma(-phase.isothermal, dp, q.compression);
-        result.tangent += q.tangent - phase.isothermal;
+        result.change += q.compression;
+        result.tangent += q.tangent;
     }
     return result;
 }
@@ -354,12 +453,16 @@ Compression gas_response(std::span<const GasResponse> phases, double fixed, doub
     }
     for (const auto& phase : phases)
     {
+        if (!phase.valid || !phase.hinge.valid())
+            return {.valid = false};
         result.tangent += phase.hinge.slope(dp);
         result.change += phase.hinge.change(dp);
         for (size_t r = 0; r < phase.segments.size(); ++r)
         {
             const auto& s = phase.segments[r];
             const auto& h = s.births.hinge;
+            if (!h.valid())
+                return {.valid = false};
             if (h.c_on == 0. && s.film_compliance == 0.)
                 continue;
             const auto v = phase.inventory.specific(r, dp, s.representative_mass);

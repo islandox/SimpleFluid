@@ -84,6 +84,16 @@ struct SIMPLEFLUID_SOLVERS_LOCAL HeightSeed
     return std::copysign(std::max(std::abs(screened), std::min(std::abs(secant), cap)), screened);
 }
 
+/** Preserve the face contribution before adding any storage. A packed
+ * diagonal may have lost the entire face term to rounding.
+ */
+struct SIMPLEFLUID_SOLVERS_LOCAL FrozenPressureDiagonal
+{
+    size_t slot;
+    double face;
+    [[nodiscard]] double with_storage(double storage) const { return face + storage; }
+};
+
 /** Shared by all geometry frames of one coupled preview. The controller owns the
  * height search and the flow corrector supplies a new proposal after projection.
  */
@@ -115,6 +125,36 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
     std::optional<double> screening;
     bool support_changed = false; ///< Local latch until the next height proposal.
     bool stable_response = false; ///< Agreed across all ranks for the current proposal.
+    int deferred_sweeps = 0;
+    double previous_projection = 0.; ///< Last provisional volume move request.
+
+    void invalidate_sensitivity()
+    {
+        active_compliance.clear();
+        cap = {};
+        refresh_cap = {};
+    }
+
+    // Only the next iterate is affected. A measured or rate-driven move
+    // always takes priority over an unresolved provisional correction.
+    [[nodiscard]] bool defer_sweep(int iteration, double projected, double threshold, bool eligible)
+    {
+        if (iteration == 0)
+            deferred_sweeps = 0;
+        // An ordinary hold can have a vanishing projection while the
+        // pressure modes settle. Compare only actual requests to move.
+        if (!eligible)
+            return false;
+        const bool improving = std::abs(projected) < std::abs(previous_projection);
+        previous_projection = projected;
+        if (!improving || deferred_sweeps >= 2 || (!stable_response && iteration == 0) || !screening || refresh_cap ||
+            !(cap.fraction > 0. && std::abs(projected) * cap.fraction <= threshold))
+            return false;
+        ++deferred_sweeps;
+        stable_response = false;
+        return true;
+    }
+
     void damp_restage_pressure(Flow::State& guess, const eqmom_native_detail::SourceBatch& sources) const;
     void update_screening(
         const Mesh& mesh, const Flow::State& accepted, std::span<const double> susceptibility, double dt);
@@ -127,9 +167,9 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
         intervals.clear();
         response.clear();
         fixed_compliance.clear();
-        active_compliance.clear();
-        cap = {};
-        refresh_cap = {};
+        invalidate_sensitivity();
+        previous_projection = 0.;
+        deferred_sweeps = 0;
         screening.reset();
         stable_response = false;
         support_changed = true;

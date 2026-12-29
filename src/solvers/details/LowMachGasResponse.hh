@@ -7,6 +7,7 @@
 #include "solvers/details/LowMachFilmResponse.hh"
 #include "solvers/details/LowMachGasInventory.hh"
 #include "utils/export_helper.hh"
+#include <cmath>
 #include <span>
 #include <vector>
 
@@ -28,6 +29,10 @@ struct SIMPLEFLUID_SOLVERS_LOCAL GasHinge
     double switch_delta = 0.;     ///< Pressure increment to onset, Pa.
     bool forming = false;
 
+    [[nodiscard]] bool valid() const
+    {
+        return c_off >= 0. && c_on >= c_off && std::isfinite(c_on) && std::isfinite(switch_delta);
+    }
     [[nodiscard]] double slope(double dp) const;
     [[nodiscard]] double change(double dp) const; ///< Signed compression from zero to dp, m^3.
 };
@@ -47,7 +52,6 @@ struct SIMPLEFLUID_SOLVERS_LOCAL GasHistory
     void observe_partition(const eqmom_native_detail::SourceReceipt* receipt);
 
 private:
-    friend struct GasResponse;
     struct Sample
     {
         double pressure = 0., source = 0., specific_volume = 0.;
@@ -57,18 +61,27 @@ private:
     std::vector<double> partition;
 
     double sample(double p, double source, double mass, double volume, double fixed_compliance, bool producing,
-        const eqmom_native_detail::SourceReceipt* receipt, const SpeciesCatalog* catalog, double donor_share = 1.);
+        const eqmom_native_detail::SourceReceipt* receipt, const SpeciesCatalog* catalog);
     void fit(double p);
 };
 
-/** The sectional fit is in kilograms. Its volume conversion follows the
- * current segment EOS, independently of the mass already in the stock.
+/** The envelope fits the observed source volumes. Its slopes are
+ * normalized by the current specific volume for integration with the EOS.
  */
 struct SIMPLEFLUID_SOLVERS_LOCAL SegmentResponse
 {
-    GasHistory births;
-    double previous_pressure = 0., previous_film = 0.;
-    double film_compliance = 0., representative_mass = 0.;
+    struct
+    {
+        GasHinge hinge;
+        double source_mass = 0.;
+        bool repartitioned = false;
+    } births;
+    double previous_pressure = 0., previous_film = 0., previous_volume = 0.;
+    double raw_film = 0., film_compliance = 0.; ///< Before and after shared-pool redistribution, kg/Pa.
+    double representative_mass = 0., specific_volume = 1.;
+    bool seeded = false;
+
+    void observe(double pressure, double specific, const SegmentTransfer& transfer, double seed);
 };
 
 struct SIMPLEFLUID_SOLVERS_LOCAL GasResponse : GasHistory
@@ -76,6 +89,8 @@ struct SIMPLEFLUID_SOLVERS_LOCAL GasResponse : GasHistory
     GasInventory inventory;
     std::vector<SegmentResponse> segments;
     double isothermal = 0.;
+    bool valid = true;
+    bool tracking_births = false;
     double sampled_pressure = 0.; ///< Rate-law input, which can differ from the caloric anchor.
 
     void sample_segments(GasInventory anchor, std::span<const SegmentTransfer> transfers, double pressure, double fixed,

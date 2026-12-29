@@ -133,7 +133,7 @@ the thermodynamic state, solves momentum and projects pressure. The
 controller owns the geometry and makes one of three decisions.
 
 1. **Move.** If both the EOS volume defect and the projected global volume
-   correction exceed the movement threshold, restage immediately. At a
+   correction exceed the movement threshold, normally restage immediately. At a
    converged flow iterate the measured defect controls the volume test. The threshold
    is the minimum of the surface and solver volume tolerances and the
    level tolerance converted to volume using the constant area. The
@@ -145,7 +145,17 @@ controller owns the geometry and makes one of three decisions.
    continuity limit, make a projected move when the proposed height is
    representable and inside the allowed range.
 2. **Continue on the same frame.** Keep the current height while the
-   corrections settle. Recheck the height on each projection. A changed
+   corrections settle. For screened EQMOM with stable support or a repeated
+   corrector, the discrete cap sweep $|f r|$ can already be within the
+   movement threshold even when the distributed defect $|r|$ is larger.
+   Refresh a pending cap tangent before evaluating the sweep. Defer at
+   most two such moves per height, only when the projected defect has
+   decreased in magnitude since the previous provisional volume move
+   request. An ordinary hold makes no request and preserves that reference.
+   A held corrector keeps the support-change latch and cannot
+   establish stable support for a height extrapolation. Flow convergence
+   and a required continuity move both override deferral.
+   Recheck the height on each projection. A changed
    geometry always requires at least two fresh evaluations on that frame
    before acceptance. All source, transport, thermal, viscous and Fourier
    comparisons must pass there.
@@ -233,26 +243,44 @@ $$
 Accumulate the signed mass derivatives by donor segment, propagating
 the pool derivative chronologically and using the midpoint concentration
 for split film stages. Freeze birth debits, donor weights and routing.
-For opaque laws, missing midpoint inputs, an unresolved donor measure,
-invalid partials or a moving outlet use a same-partition secant of the film and lower-exit mass on that segment. No pressure
-dependence is inferred from the value of a callback. For opposing signs
-retain the nonnegative part of the net anchor volume compliance and
-apportion it among the contracting segments in proportion to their
-anchor contributions. This guards monotonicity without altering the
-actual transfers.
+An explicit partial updates at every pressure, including a repeated
+sample. For opaque laws or missing midpoint inputs, a compatible
+inactive pair can supply the film slope. No pressure dependence is
+inferred from a callback value. For opposing signs retain the nonnegative
+part of the net anchor volume compliance and apportion it among
+contracting segments. A nonfinite partial invalidates the surrogate.
 
-**Births.** Positive population production activates the screened height
-response. Only birth allocations enter each receiving segment's mass
-hinge. Track forming and inactive observations separately at their rate
-pressures. A resolved crossing secant bounds the forming slope from
-below on a switch. Rising-pressure plateaus can reduce a dominant slope
-by at most a factor of two per sample. Intersect the branches inside
-the observed pressure bracket. A single observed branch is linear.
-A contradictory observation invalidates the opposite boundary. A
-changed physical substep partition resets the fit. On existing stock,
-the first dissolved-film record can seed the slope from dissolved mass
-divided by pressure, apportioned among the birth segments. Skip leading
-collision stages.
+**Source-volume envelope.** For each segment record the pressure and
+the combined transfer volume $(m_{\rm birth}+m_{\rm film})v$ using
+that observation's specific volume. Births identify the forming side.
+An initially dry cell supplies a zero endpoint even before screening.
+The first forming sample uses that endpoint when its rate pressure and
+carrier anchor agree to secant resolution. An unscreened film transfer
+alone does not establish shutoff. On existing stock the first film record
+can seed formation from the dissolved inventory before the split,
+apportioned by birth mass.
+
+A decreasing volume secant measures total uptake, including film
+growth on newborns. Assign only the excess over the represented film
+response to the forming branch. A birth plateau can therefore resolve
+a change in total uptake even if birth mass changes by a rounding unit
+in the other direction. Same-side pressure differences at or below
+$\sqrt{\epsilon}\max(p_0,p_1)$ and wrong-sign secants supply no new
+slope. A discrete switch instead uses distinct pressures even within
+that interval. Fit a continuous hinge through the switch chord, using
+an interior intersection when a compatible forming slope resolves it.
+On a birth-only approach to shutoff, use the derivative of the quadratic
+through two forming points and the inactive endpoint. This convex
+combination of adjacent secants keeps a flat forming plateau from
+erasing the observed switch and tends to the local slope as the
+forming pressure increment shrinks.
+If a new dry sample disproves the estimated onset, move the onset to
+that observation and halve the return slope once. A reversal alone
+does not imply another miss.
+
+Fresh height schedules can differ across a switch. Keep the volume
+endpoints across those choices and discard the fit when a retained
+schedule is repartitioned. The envelope changes only pressure guesses.
 
 For both source terms integrate the mass compliance against the segment's
 specific volume $v_r(p)=V_r(p)/M_r$, splitting at any birth switch.
@@ -260,8 +288,8 @@ For an empty ideal-gas segment use the receiving bubble mass. If the
 whole family vanishes its last observed temperature and tension can
 supply that calculation without retaining any stock. For one occupied
 node the volume integral divided by its anchor volume is
-$3B\log y-(L/2)(1-y^{-2})$. The source terms describe changes in mass
-alone. Compression of the current stock is counted only in $Q_{\rm inv}$.
+$3B\log y-(L/2)(1-y^{-2})$. Only transferred mass enters the source observations.
+Compression of the existing stock belongs to $Q_{\rm inv}$.
 
 ### Inner pressure prediction
 
@@ -276,12 +304,24 @@ $$
 =b+[Q'(x)x-Q(x)]/\Delta t .
 $$
 
-Reuse the graph and invalidate numeric setup on each change. All ranks
-participate in bounds checks and backtracking on the largest scaled
-volume defect. Require a stable active set, a resolved Taylor remainder
-and a resolved smooth update. A failed refinement or eight-solve
-exhaustion returns to the original linear solve and its ordinary
-recovery checks. Recovery uses the integrated secant. The carrier
+Store the face-only diagonal before adding storage. Rebuild each
+diagonal from that frozen value, including the deferred cap solve.
+Reuse the graph and invalidate numeric setup on each change.
+
+On the nonlinear path, start at zero and use 99% of the globally
+limiting step when the first solve leaves an open pressure interval.
+Backtrack against the largest scaled volume defect over the last four
+accepted iterates, initially the defect at zero. On later trials a
+blocked row can use the nearest interior tangent continued affinely
+for the merit calculation. Evaluate the EOS only inside its interval.
+Only an unprojected full solve can finish. Require a resolved Taylor
+remainder and smooth update. Adjacent representable pressures can
+straddle a kink even at a resolved root.
+
+Limit the nonlinear iteration to 20 linear solves (eight for exact
+affine verification). Failure returns to the original linear solve
+and its ordinary recovery checks, discarding its stale cap sensitivity.
+Successful recovery uses the integrated secant. The carrier
 roundoff check also accounts for compression along the traversed
 branches. Warm transfers carry history only within this preview.
 Cold restaging, pressure rejection and rollback discard it. The
@@ -315,6 +355,8 @@ Test the change in this equation at the final pressure tangent. If it
 exceeds the linear tolerance on the volume weights, refresh the
 sensitivity only when proposing a height move. This extra cap solve
 does not change the pressure projection or call the source provider.
+The sensitivity-only solve skips the zero continuity column and solves
+the three response columns with their original residual policies.
 The resulting fraction $f$ gives $\Delta h=f r/A$. Transfer the pressure
 guess using $q/f$ times the actual cap volume rate change, so a bounded
 or rounded elevation uses the corresponding pressure increment. The

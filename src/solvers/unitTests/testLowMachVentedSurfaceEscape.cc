@@ -2567,6 +2567,7 @@ struct NucleatingColumn
         NearThreshold,
         Alternating,
         TraceFilm,
+        AdaptiveFilm,
         Sectional
     };
     // The nucleus and both seed masses lie at local coordinate x=1/2.
@@ -2638,6 +2639,8 @@ struct NucleatingColumn
         options.linear.tolerance = 1e-12;
         options.phase_roles = {{Flow::PhaseRole::BulkLiquid, "pool"}, {Flow::PhaseRole::DispersedGas, family_name}};
         std::vector<EqmomSegmentSpec> segments{{.5 * nucleus_mass, 1.5 * nucleus_mass, EqmomKernelKind::Beta, 2, 4, 0}};
+        if (law == Activation::AdaptiveFilm)
+            segments.front().primary_nodes = 1;
         if (sectional)
         {
             segments = {{.5 * small_mass, 1.5 * small_mass, EqmomKernelKind::Beta, 1, 4, 0},
@@ -2734,6 +2737,8 @@ struct NucleatingColumn
         reacting.phases = {{SpeciesPhase::Liquid, {}, {SpeciesPhase::Liquid, SpeciesPhase::Dissolved}},
             {SpeciesPhase::Dispersed, family_name, {}}};
         reacting.maximum_correctors = corrector_budget;
+        if (law == Activation::AdaptiveFilm)
+            reacting.eqmom_substep_controls.emplace().relative_tolerance = .02;
         reacting.vented_surface = std::make_shared<const MixtureVentedSurfaceOptions>(surface);
         reacting.source_identity = "delayed heat extraction in the lower cell";
         reacting.source = [mesh = mesh, split](const CoupledReactionContext& context, double)
@@ -2780,6 +2785,22 @@ struct NucleatingColumn
                     {
                         const double activation = -std::expm1((p - film_birth_pressure) / film_birth_width);
                         events.birth_atoms.push_back({rate * activation, small_mass, EqmomPhaseExchange::Dissolved});
+                    }
+                    return events;
+                }
+                if (law == Activation::AdaptiveFilm)
+                {
+                    // Only a forming sweep populates this otherwise dry cell.
+                    // Fresh substeps resolve uptake on the newborns.
+                    if (context.accepted_time >= interval && p < film_birth_pressure)
+                    {
+                        const double activation = -std::expm1((p - film_birth_pressure) / film_birth_width);
+                        events.birth_atoms.push_back({rate * activation, nucleus_mass, EqmomPhaseExchange::Dissolved});
+                        using Law = eqmom_source_detail::FrozenMassFilmLaw;
+                        const Law film(+[](double, std::uint32_t) { return EqmomFilmValues{.0002, 1., .5}; });
+                        events.film = EqmomImplicitFilm{vapor_id, context.phase_volumes[solution],
+                            film.with_pressure_partial([](double, std::uint32_t)
+                                { return Law::PressurePartial{.0002, 0., EqmomFilmValues{.0002, 1., .5}}; })};
                     }
                     return events;
                 }
@@ -3006,6 +3027,127 @@ TEST_F(LowMachVentedSurfaceEscape, CoupledPicardSwitchingCellsResetAfterRejected
     column.controller->commit(retained);
     check_same(column.flow->state(), retained.state(), false);
     check_same_surface(*column.controller->diagnostics().vented_surface, surface);
+}
+
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardVentedDiagonalRetainsFaceWhenStorageDominates)
+{
+    constexpr double face = 0x1p-54;
+    const vented_detail::FrozenPressureDiagonal diagonal{0, face};
+    EXPECT_EQ(diagonal.with_storage(1.), 1.);
+    const double endpoint = diagonal.with_storage(face);
+    EXPECT_EQ(endpoint, 2. * face);
+    EXPECT_EQ(.5 + .5 * face / endpoint, .75);
+}
+
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardBoundsCapDeferralAndInvalidatesFallback)
+{
+    vented_detail::CoupledStep step;
+    step.screening = 1.;
+    step.cap.fraction = .25;
+    step.support_changed = true;
+    step.previous_projection = 4.;
+    EXPECT_TRUE(step.defer_sweep(1, 3., 1., true));
+    EXPECT_TRUE(step.support_changed);
+    EXPECT_FALSE(step.stable_response);
+    EXPECT_TRUE(step.defer_sweep(2, 2.5, 1., true));
+    EXPECT_FALSE(step.defer_sweep(3, 2., 1., true));
+    step.stable_response = true;
+    EXPECT_TRUE(step.defer_sweep(0, 1.75, 1., true));
+    EXPECT_FALSE(step.stable_response);
+    EXPECT_FALSE(step.defer_sweep(1, 1.75, 1., true));
+    EXPECT_FALSE(step.defer_sweep(2, 1.8, 1., true));
+    EXPECT_FALSE(step.defer_sweep(3, 1.7, 1., false));
+    step.refresh_cap = [](auto&) {};
+    EXPECT_FALSE(step.defer_sweep(4, 1.6, 1., true));
+    step.cap.pressure_per_rate = {1.};
+    step.active_compliance = {2.};
+    step.invalidate_sensitivity();
+    EXPECT_FALSE(step.refresh_cap);
+    EXPECT_TRUE(step.cap.pressure_per_rate.empty());
+    EXPECT_TRUE(step.active_compliance.empty());
+    EXPECT_EQ(step.cap.fraction, 0.);
+    EXPECT_FALSE(step.defer_sweep(5, 1.5, 1., true));
+    step.reset_pressure_response();
+    EXPECT_EQ(step.deferred_sweeps, 0);
+    EXPECT_EQ(step.previous_projection, 0.);
+}
+
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardSettlesAfterCancellationOnTheFirstProjection)
+{
+    // Unit area and volumes in units of the movement threshold. The
+    // settled column has dr/dh = -1/f. Two relaxing pressure modes cancel
+    // the first projection after each move, then expose the previous sweep.
+    constexpr double fraction = .225;
+    vented_detail::CoupledStep step;
+    step.screening = 4.;
+    step.cap.fraction = fraction;
+    step.previous_projection = 4.;
+    double last_sweep = fraction * step.previous_projection;
+    double height = last_sweep / 2.;
+    for (int frame = 1; frame <= 3; ++frame)
+    {
+        const double settled = -height / fraction;
+        double slow = 1., fast = 1.;
+        for (int i = 0; i < 16; ++i)
+        {
+            const double projected = (1. - slow) * settled - (31. / 16.) * (slow - fast) * last_sweep / fraction;
+            const bool move = std::abs(settled) > 1. && std::abs(projected) > 1.;
+            const bool deferred = step.defer_sweep(i, projected, 1., move);
+            if (i == 0)
+                EXPECT_FALSE(deferred);
+            if (frame == 1 && i == 1)
+                EXPECT_TRUE(deferred);
+            if (move && !deferred)
+            {
+                last_sweep = fraction * projected;
+                height += last_sweep;
+                break;
+            }
+            if (std::abs(settled) <= 1. && std::abs(projected) <= 1. && std::abs(projected - settled) < .01)
+            {
+                EXPECT_EQ(frame, 2);
+                return;
+            }
+            slow *= .5;
+            fast *= .125;
+        }
+    }
+    FAIL() << "Restaging repeatedly restarted the pressure modes";
+}
+
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardDryShutoffRetainsResponseAcrossFreshFilmPartitions)
+{
+    using Column = NucleatingColumn;
+    Column column(HeightCoupling::CoupledPicard, 37500., false, Column::Activation::AdaptiveFilm);
+    column.controller->advance(Column::interval);
+    const auto before = column.inventory(column.flow->state());
+    const auto saved = column.controller->serialize_coupled_restart();
+    const auto trial = column.controller->preview(Column::interval);
+    check_coupled_height_work(trial, Column::corrector_budget);
+    const auto& d = trial.diagnostics();
+    RecordProperty("source_evaluations", d.flow.source_evaluations);
+    record_pressure_work(*d.vented_surface);
+    bool formed = false, shutoff = false, returned = false;
+    for (double p : column.onset_pressures)
+    {
+        const bool on = p < Column::film_birth_pressure;
+        returned |= shutoff && on;
+        shutoff |= formed && !on;
+        formed |= on;
+    }
+    EXPECT_EQ(total(*column.mesh, int(returned)), 1);
+    int refined = 0;
+    for (const auto& row : trial.eqmom_source_receipt()->cells)
+        if (row[vapor] && row[vapor]->births > 0. && row[vapor]->replay.size() > 2)
+            ++refined;
+    EXPECT_EQ(total(*column.mesh, refined), 1);
+    const auto after = column.inventory(trial.state());
+    EXPECT_GT(after.gas_moles * Column::molar_mass, after.count * Column::nucleus_mass);
+    near(after.count, d.population_births[vapor], after.count);
+    near(before.dissolved_moles - after.dissolved_moles, after.gas_moles, after.gas_moles);
+    near(after.energy - before.energy, Column::cooling + d.flow.pressure_work, Column::cooling);
+    EXPECT_TRUE(vented_detail::satisfies_flow_gates(column.flow->options(), d.flow));
+    EXPECT_EQ(column.controller->serialize_coupled_restart(), saved);
 }
 
 TEST_F(LowMachVentedSurfaceEscape, CoupledPicardSectionalBirthFilmAndCapillaryInventory)

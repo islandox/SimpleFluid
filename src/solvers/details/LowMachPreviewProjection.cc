@@ -369,20 +369,29 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
             if (step.screening && (volume_move || rate_move))
                 step.update_screening(mesh, accepted, momentum.volume_susceptibility, dt);
         }
-        if (volume_move || rate_move)
+        // Decide with the endpoint sensitivity. A pending refresh alone
+        // must not force a restage before we know the actual cap sweep.
+        if ((volume_move || rate_move) && step.refresh_cap)
         {
+            auto* timing = height_timing_detail::current;
+            linear_timing_detail::Scope linear_work(timing ? &timing->pressure : nullptr);
+            height_timing_detail::Timer timer(&LowMachHeightTiming::projection_seconds);
+            step.refresh_cap(step.cap);
+            step.refresh_cap = {};
+        }
+        const bool provisional = volume_move && !rate_move && !converged && eqmom_sources;
+        const bool deferred = step.defer_sweep(current.iteration, predicted, threshold, provisional);
+        if (!deferred && (volume_move || rate_move))
+        {
+            if (!provisional)
+                step.previous_projection = 0.;
+            // Only a real provisional move consumes the support history.
+            if (!converged)
+                step.support_changed = false;
             check_corrector_budget(current.iteration, projected, flux_change, viscous_error, vessel_thermal_residual,
                 turbulent_thermal_residual);
             if (current.iteration > 0 && !converged && step.screening && eqmom_sources)
                 step.damp_restage_pressure(trial, *eqmom_sources);
-            if (step.refresh_cap)
-            {
-                auto* timing = height_timing_detail::current;
-                linear_timing_detail::Scope linear_work(timing ? &timing->pressure : nullptr);
-                height_timing_detail::Timer timer(&LowMachHeightTiming::projection_seconds);
-                step.refresh_cap(step.cap);
-                step.refresh_cap = {};
-            }
             step.residual = volume_move && converged ? volume.volume_residual_m3 : predicted;
             return Outcome::Restage;
         }

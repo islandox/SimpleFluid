@@ -67,7 +67,7 @@ void CoupledStep::update_screening(
     const double prior = screening.value_or(0.);
     stable_response = global[2] == 0. && global[3] > 0. && prior > 0. && x > 0. &&
                       std::min(prior, x) >= std::max(prior, x) / std::numbers::sqrt2;
-    support_changed = false;
+    support_changed = global[2] != 0.;
     screening = x;
 }
 

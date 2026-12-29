@@ -194,6 +194,55 @@ TEST_F(LowMachPressurePredictor, DistributedOppositeCrossingsHaveOneCommonRoot)
     RecordProperty("inner_solves", solution.solves);
 }
 
+TEST_F(LowMachPressurePredictor, FormingPlateauResolvesNeighbouringGrossTransferOnAHeldHeight)
+{
+    // A forming cell feeds a pressure-sensitive neighbour. Both volume
+    // defects are small long before successive gross transfers agree.
+    constexpr double specific = 3.5744, fixed = 2.195e-15;
+    constexpr double start = 146511.5296975519, target = 146513.1692;
+    constexpr double mass = 1.170870039129708e-10, uptake_slope = 8.e-16;
+    const SpeciesCatalog catalog({{1, "gas", .025, {}, {SpeciesPhase::Dispersed}}});
+    std::array<GasResponse, 1> gas;
+    const auto observe = [&](double pressure, double birth, double total)
+    {
+        GasInventory stock;
+        stock.pressure = pressure;
+        const double volume = specific * total;
+        stock.segments.push_back({total, volume, {{volume, std::numeric_limits<double>::infinity(), 0.}}});
+        const std::array transfer{SegmentTransfer{.birth_kg = birth, .film_kg = total - birth}};
+        gas.front().sample_segments(std::move(stock), transfer, pressure, fixed, nullptr, catalog, true);
+    };
+    // Measured approach to the forming plateau. Births then change by
+    // rounding units while total uptake continues to fall with pressure.
+    observe(146509.2154275278, 2.52306365065105e-12, 1.175887652281355e-10);
+    observe(146511.1147922847, 2.473342858097647e-12, 1.171039368536697e-10);
+    double p = start, birth = 2.471634735595999e-12;
+    // Eliminate the second row of a two-cell chain with a fixed outlet.
+    // The neighbouring cell follows three quarters of the pressure change.
+    constexpr double link = 8.4e-13, outlet = 2.8e-13;
+    constexpr double share = link / (link + outlet), face = link * (1. - share);
+    const auto gross = [](double pressure) { return 1070.395 - .431 * (pressure - start); };
+    double previous = gross(start), change = 0.;
+    for (int sweep = 0; sweep < 6; ++sweep)
+    {
+        if (sweep >= 2)
+            birth = std::nextafter(birth, 1.);
+        observe(p, birth, mass - uptake_slope * (p - start));
+        const double current = gross(start + share * (p - start));
+        change = std::abs(current - previous) / (1.e-8 * std::max(previous, current));
+        if (sweep == 1)
+            EXPECT_GT(change, 1.);
+        previous = current;
+        const double residual = (face + fixed + specific * uptake_slope) * (target - p);
+        EXPECT_LT(std::abs(residual), 1.225e-11);
+        const auto response = gas_response(gas, fixed, 0.);
+        ASSERT_TRUE(response.valid);
+        p += residual / (face + response.tangent);
+    }
+    EXPECT_LE(change, 1.);
+    EXPECT_NEAR(p / target, 1., 1.e-10);
+}
+
 TEST_F(LowMachPressurePredictor, SectionalInventoryPoolAndBirthUseDistinctVolumesOnEmptyRanks)
 {
     // The small segment has twice the internal pressure of the large
@@ -305,9 +354,78 @@ TEST_F(LowMachPressurePredictor, DampedDryTrialCanCrossTheHingeOnTheNextSolve)
             return true;
         });
     ASSERT_TRUE(result.converged);
-    EXPECT_EQ(result.solves, 3);
+    // The analytic interval limit reaches the forming side on the
+    // first trial, without the extra solve required by halving.
+    EXPECT_EQ(result.solves, 2);
     if (owner)
         EXPECT_NEAR(result.pressure[0] / -1.76, 1., 1.e-14);
+}
+
+TEST_F(LowMachPressurePredictor, NarrowIntervalAndAdjacentKinkResolveOnEmptyRanks)
+{
+    // Eliminate the cap row of a two-cell chain with equal volume
+    // weights. Its remaining equation is face*x + Q(x) = load.
+    const bool owner = comm->getRank() == 0;
+    const auto verify = [&](double face, double slope, double threshold, double exact, double load)
+    {
+        std::vector<GasResponse> gas(owner ? 1 : 0);
+        if (owner)
+            gas[0].hinge = {slope, 0., threshold, false};
+        const std::vector<double> fixed(gas.size(), 0.), rhs(gas.size(), load), first(gas.size(), load / face);
+        const std::vector<PressureInterval> interval(gas.size(), {1., -4., 4.});
+        const PressurePredictor predictor{gas, fixed, 1, 1., interval, 1.e-12, rhs};
+        const auto result = predictor.refine(*comm, first,
+            [&](auto diagonal, auto shift, auto pressure)
+            {
+                if (owner)
+                    pressure[0] = (load + shift[0]) / (face + diagonal[0]);
+                return true;
+            });
+        ASSERT_TRUE(result.converged);
+        EXPECT_LE(result.solves, 2);
+        if (owner)
+        {
+            const double x = result.solves == 1 ? first[0] : result.pressure.at(0);
+            EXPECT_NEAR(x / exact, 1., 1.e-14);
+            EXPECT_NEAR(face * x + slope * std::min(x - threshold, 0.), load, 1.e-14);
+        }
+    };
+    // Even after 24 halvings the unconstrained trial is outside.
+    verify(0x1p-32, 1., -.5, -1., -.5 - 0x1p-32);
+    // The two affine roots round to opposite sides of the same kink.
+    verify(3., .1, -2.7, -2.7, 3. * -2.7);
+}
+
+TEST_F(LowMachPressurePredictor, FeasibleFirstSolveNearThePressurePoleMustReduceTheResidual)
+{
+    const bool owner = comm->getRank() == 0;
+    constexpr double bulk = 1024., face = 0x1p-32;
+    constexpr double load = -1023. * (face + 1. / bulk);
+    std::vector<GasResponse> gas(owner ? 1 : 0);
+    if (owner)
+    {
+        gas[0].inventory.pressure = bulk;
+        gas[0].inventory.segments.push_back({1., 1., {{1., bulk, 0.}}});
+        gas[0].isothermal = 1. / bulk;
+    }
+    const std::vector<double> fixed(gas.size(), 1. / bulk), rhs(gas.size(), load), first(gas.size(), -1023.);
+    const std::vector<PressureInterval> interval(gas.size(), {1., -1023.5, bulk});
+    const PressurePredictor predictor{gas, fixed, 1, 1., interval, 1.e-12, rhs};
+    const auto result = predictor.refine(*comm, first,
+        [&](auto diagonal, auto shift, auto pressure)
+        {
+            if (owner)
+                pressure[0] = (load + shift[0]) / (face + diagonal[0]);
+            return true;
+        });
+    ASSERT_TRUE(result.converged);
+    EXPECT_LE(result.solves, 5);
+    if (owner)
+    {
+        const auto residual = [](double x) { return face * x + x / (bulk + x) - load; };
+        EXPECT_GT(std::abs(residual(first[0])), 1000. * std::abs(residual(0.)));
+        EXPECT_NEAR(residual(result.pressure.at(0)), 0., 1.e-12);
+    }
 }
 
 TEST_F(LowMachPressurePredictor, OutOfDomainTrialBacktracksAndImpossibleRootKeepsFirstSolution)
