@@ -212,6 +212,14 @@ struct Fixture
                 EXPECT_NEAR(fraction * corrected.value(face) + slip.value(face), sign, 2e-12);
             }
         }
+        // The adjacent cell must see the new rate on its ghost face too,
+        // including after changing the fraction or rejecting an earlier solve.
+        for (std::size_t i = 0; i < corrected.num_local_entries(); ++i)
+        {
+            const auto face = static_cast<LO>(i);
+            const double expected = grid->is_geometry_exterior_face(face) ? 0. : orientation(face) * carrier;
+            EXPECT_NEAR(corrected.local_value(face), expected, 2e-12);
+        }
     }
     void zero_theta_oracle(const Driver::Result& result) const
     {

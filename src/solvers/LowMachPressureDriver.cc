@@ -47,6 +47,9 @@ struct LowMachPressureDriver::Implementation
     SP<const Equation::Mesh> mesh;
     Equation::ScalarField correction;
     Equation::VectorField gradient;
+    Pack::vector_type pressure_rhs;
+    Equation::FaceField candidate_flux;
+    std::optional<Equation::ScalarField> nonlinear_correction;
     BelosLinearSolver<Equation::Pack> solver;
     OrthogonalAssembly orthogonal;
 
@@ -88,7 +91,8 @@ struct LowMachPressureDriver::Implementation
 
     explicit Implementation(SP<const Equation::Mesh> grid)
         : mesh(EquationValidation::require_non_null_mesh(std::move(grid), "LowMachPressureDriver")),
-          correction(mesh, 0.0, "low_mach_pressure_correction"), gradient(mesh, "low_mach_pressure_gradient")
+          correction(mesh, 0.0, "low_mach_pressure_correction"), gradient(mesh, "low_mach_pressure_gradient"),
+          pressure_rhs(mesh->owned_cell_map(), false), candidate_flux(mesh, 0., "candidate_low_mach_flux")
     {
     }
 };
@@ -679,19 +683,25 @@ std::optional<LowMachPressureDriver::Equation::Candidate> LowMachPressureDriver:
     // Recovery multiplies the diagonal by the correction, so use the
     // integrated secant there. Height sensitivity uses the endpoint tangent.
     // Retain the original field and border until the physical gates pass.
-    std::optional<Equation::ScalarField> candidate;
     std::vector<double> secant;
     const auto error = SimpleFluid::detail::capture_local_failure(
         [&]
         {
-            candidate.emplace(driver.mesh, 0., "nonlinear_pressure_correction");
-            auto values = candidate->owned_write_view();
+            // A linear prediction already lives in the correction field.
+            // Keep it intact for fallback when a nonlinear iterate is used.
+            if (!linear)
+            {
+                if (!driver.nonlinear_correction)
+                    driver.nonlinear_correction.emplace(driver.mesh, 0., "nonlinear_pressure_correction");
+                auto values = driver.nonlinear_correction->owned_write_view();
+                for (size_t c = 0; c < nc; ++c)
+                    values(c, 0) = refined.pressure[c];
+            }
             secant = closed.eos_diagonal;
             step.active_compliance.resize(nc);
             for (size_t c = 0; c < nc; ++c)
             {
                 const double dp = linear ? first(c, 0) : refined.pressure[c];
-                values(c, 0) = dp;
                 const auto phases = predictor.phases(c);
                 const auto q = gas_response(phases, predictor.fixed[c], dp);
                 step.active_compliance[c] = q.tangent;
@@ -703,7 +713,8 @@ std::optional<LowMachPressureDriver::Equation::Candidate> LowMachPressureDriver:
         });
     if (!SimpleFluid::detail::any_rank_failed(comm, error))
     {
-        candidate->sync_ghosts();
+        auto& candidate = linear ? driver.correction : *driver.nonlinear_correction;
+        candidate.sync_ghosts();
         // A dry starting branch can have zero storage everywhere even
         // though the correction reactivates a previously observed source.
         const bool reactive = std::exchange(closed.reactive, true);
@@ -714,7 +725,7 @@ std::optional<LowMachPressureDriver::Equation::Candidate> LowMachPressureDriver:
             [&]
             {
                 recovered.emplace(
-                    closed.equation->recover_candidate(closed, *candidate, state, {flux, driver.gradient}));
+                    closed.equation->recover_candidate(closed, candidate, state, {flux, driver.gradient}));
             });
         if (!SimpleFluid::detail::any_rank_failed(comm, failure))
         {
@@ -790,7 +801,6 @@ LowMachPressureDriver::Result LowMachPressureDriver::Implementation::project(con
     auto closed = equation.close(input, mode, tolerance);
     const auto nc = grid.num_owned_cells();
     Teuchos::RCP<Pack::matrix_type> matrix;
-    auto rhs = Teuchos::rcp(new Pack::vector_type(map));
     const double volume_defect = closed.vented ? closed.residuals.global_compatibility_residual : 0.;
     std::vector<double> gauge_coupling, gauge_row;
     std::vector<Diagonal> slots;
@@ -809,7 +819,7 @@ LowMachPressureDriver::Result LowMachPressureDriver::Implementation::project(con
     collective_detail::collective_local_validation(grid, "Low-Mach pressure right-hand side",
         [&]
         {
-            auto rhs_values = rhs->getLocalViewHost(Tpetra::Access::OverwriteAll);
+            auto rhs_values = pressure_rhs.getLocalViewHost(Tpetra::Access::OverwriteAll);
             for (size_t c = 0; c < nc; ++c)
             {
                 const GO row = map->getGlobalElement(static_cast<LO>(c));
@@ -833,13 +843,13 @@ LowMachPressureDriver::Result LowMachPressureDriver::Implementation::project(con
     // during Newton refinement. Every owner must choose the same width.
     if (closed.vented && (closed.reactive || step))
         Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 2, local_flags.data(), global_flags.data());
-    Equation::FaceField candidate_flux(mesh, 0.0, "candidate_low_mach_flux");
     std::optional<Equation::Candidate> refined;
     const bool bordered = closed.reactive && global_flags[0] != 0;
     if (!uniform && (bordered || step))
         collective_detail::require_uniform_batch_options(
             grid, options, "Pressure linear batch width", "Pressure linear batch policy");
-    Border border{closed, matrix, *rhs, gauge_coupling, gauge_row, slots, options, volume_defect, global_flags[1] == 0};
+    Border border{
+        closed, matrix, pressure_rhs, gauge_coupling, gauge_row, slots, options, volume_defect, global_flags[1] == 0};
     if (bordered)
     {
         bool solved;
@@ -858,8 +868,8 @@ LowMachPressureDriver::Result LowMachPressureDriver::Implementation::project(con
     }
     else
     {
-        result.linear = solver.solve_with_statistics(
-            matrix, *rhs, correction.owned_data(), options, LinearResidualScaling{result.linear_rhs_norm_floor});
+        result.linear = solver.solve_with_statistics(matrix, pressure_rhs, correction.owned_data(), options,
+            LinearResidualScaling{result.linear_rhs_norm_floor});
         if (closed.vented)
         {
             SimpleFluid::detail::CompensatedSum<double> cap_mean;
@@ -904,7 +914,8 @@ LowMachPressureDriver::Result LowMachPressureDriver::Implementation::project(con
     state.mechanical_pressure.sync_ghosts();
     state.velocity.sync_ghosts();
     state.corrected_carrier_flux.owned_data().update(1.0, candidate_flux.owned_data(), 0.0);
-    state.corrected_carrier_flux.sync_ghosts();
+    // Recovery has already synchronized the entire candidate on this mesh.
+    state.corrected_carrier_flux.overlap_data().update(1.0, candidate_flux.overlap_data(), 0.0);
     return result;
 }
 } // namespace SimpleFluid::Reacting
